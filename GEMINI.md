@@ -1,0 +1,231 @@
+# SentinelPay — AI Assistant Context (Gemini)
+
+> **⚠️ LIVING DOCUMENT — KEEP THIS FILE IN SYNC WITH THE CODEBASE**
+>
+> This file is the single source of truth for AI assistants working on this project.
+> **You MUST update this file** whenever you make changes that affect:
+> - Module structure (new modules added/removed, port changes)
+> - Database schema (new tables, column changes, new migrations)
+> - API endpoints (new routes, changed contracts, new DTOs)
+> - Conventions & patterns (new coding standards, architectural decisions)
+> - Dependencies (new libraries, version bumps)
+> - Docker/infrastructure (new services in docker-compose, env vars)
+> - File organization (new directories, restructured packages)
+>
+> **When updating:** Modify the relevant section below — do not append a changelog.
+> The goal is that reading this file gives an accurate snapshot of the project's **current** state.
+
+## Project Overview
+
+SentinelPay is a **proof-of-concept payment processing platform** built with Java 21, Spring Boot 3.x, and Spring Cloud. It demonstrates idempotent payment processing, circuit breaker resilience, JWT authentication, and event-driven architecture via Kafka.
+
+## Architecture
+
+```
+Client → api-gateway (JWT check, rate limit)
+  → payment-service (idempotency → circuit-breaker-wrapped bank call → persist → publish PaymentEvent)
+  → Kafka → ledger-service (idempotent consume → append ledger entry)
+```
+
+### Modules (Maven multi-module monorepo)
+
+| Module | Port | Purpose | Storage |
+|--------|------|---------|---------|
+| `common-lib` | — | Shared DTOs, enums, events, exceptions, utilities | — |
+| `auth-service` | 8081 | JWT issuance (login/register/refresh), user/role management | PostgreSQL (`sentinelpay_auth`) |
+| `payment-service` | 8082 | Payment processing, idempotency, circuit breaker, outbox publishing | PostgreSQL (`sentinelpay_payment`) |
+| `ledger-service` | 8083 | Kafka consumer, append-only transaction ledger, read API | PostgreSQL (`sentinelpay_ledger`) |
+| `api-gateway` | 8080 | Spring Cloud Gateway — JWT validation, rate limiting (Redis), routing, correlation IDs | — |
+| `mock-bank-service` | 8085 | Configurable mock bank (success/decline/slow/down) | — |
+
+### Database Model (auth-service — 4-table RBAC)
+
+- `users` — identity (UUID PK, username, email, password_hash, enabled)
+- `roles` — role definitions (UUID PK, name UNIQUE, description) — seeded via Flyway migration
+- `user_roles` — join table (composite PK: user_id, role_id)
+- `refresh_tokens` — session management (token stored as SHA-256 hash, not plaintext)
+
+### Key Technologies
+
+- **Java 21**, **Spring Boot 3.3.5**, **Spring Cloud 2023.0.3**
+- **Spring Cloud Gateway** (reactive, Netty-based)
+- **Spring Security** with JWT (jjwt 0.12.6, HS256 signing)
+- **Resilience4j** 2.2.0 (circuit breaker, time limiter, retry, bulkhead)
+- **Apache Kafka** for payment events
+- **PostgreSQL** with Flyway migrations (ddl-auto=validate)
+- **Redis** for API gateway rate limiting
+- **Testcontainers** 1.20.1 for integration tests
+- **Docker Compose** for full-stack orchestration
+
+## Conventions & Patterns
+
+### Code Style
+- **DTOs**: Java `record` types at API boundaries. Never expose JPA entities over the wire.
+- **Money**: Always `BigDecimal`, never `double`/`float`. This is a hard fail in the rubric.
+- **Card data**: Never store or log raw PAN. Use `cardToken` (tokenized reference) and `maskedCard` (`**** **** **** 1234`). `CardMaskingUtil` in common-lib handles masking.
+- **Enums**: Stored as `@Enumerated(EnumType.STRING)`, never ordinals.
+- **Exceptions**: Custom domain exceptions (`IdempotencyConflictException`, etc.) caught by `@RestControllerAdvice` → standard `ApiError` response body.
+- **Logging**: Structured JSON logs. Correlation ID in every log line via MDC. Card data masked.
+
+### Database
+- **Flyway** manages all schema migrations (`src/main/resources/db/migration/V*__*.sql`)
+- Hibernate validates schema only (`ddl-auto: validate`)
+- `TIMESTAMPTZ` for all timestamps (timezone-aware)
+- UUID primary keys (prevents enumeration attacks)
+- Optimistic locking (`@Version`) on payment records
+
+### Payment State Machine
+```
+CREATED → AUTHORIZED → CAPTURED → REFUNDED
+                     ↘ DECLINED
+         ↘ FAILED
+```
+- Valid transitions enforced at the enum level — invalid transitions throw `IllegalStateException`
+- `DECLINED`: Bank rejected — **never retry**
+- `FAILED`: Internal error (timeout, circuit breaker) — may be retryable
+- `REFUNDED`: Only from `CAPTURED`, admin-only, partial refunds allowed
+- Ledger entries are **append-only** — no updates or deletes, enforced at code level
+
+### Security
+- JWT validated at API gateway AND at each downstream service (defense in depth)
+- Roles: `ROLE_USER` (create payments, view own), `ROLE_ADMIN` (view all, refund, query ledger)
+- Secrets via environment variables: `JWT_SECRET`, `DB_PASSWORD`, etc. — never hardcoded
+- Refresh tokens stored as SHA-256 hashes in DB (rotation with reuse detection)
+- BCrypt password hashing (strength 12)
+
+### Kafka
+- Topic: `payment-events`
+- Partition key: `paymentId` (ordering per payment)
+- Consumer idempotency via `eventId` (unique constraint / processed-event table)
+- DLQ for poison messages after N retries
+- Transactional outbox pattern for crash-safe publishing
+
+### Idempotency (CORE)
+- `POST /payments` requires `Idempotency-Key` header (UUID)
+- Same key + same payload → return original result (no re-charge)
+- Same key + different payload → 409 Conflict
+- Concurrent same key → exactly one charge (DB-level locking)
+- Keys persisted with TTL/cleanup strategy
+
+### Resilience (Resilience4j wrapping bank gateway call)
+- Circuit breaker: opens after configurable failure rate
+- Time limiter: 3s timeout on bank calls
+- Retry: transient errors only, NEVER retry declines
+- Bulkhead: cap concurrent bank calls
+- States exposed via Actuator: CLOSED → OPEN → HALF_OPEN → CLOSED
+
+## Hard Constraints (Red-Flag Fails)
+
+1. **No path to double charge** — under client retries, Kafka redeliveries, or concurrent duplicates
+2. **No full card numbers** in logs, DB, or API responses — only tokenized refs and masked display
+3. **No downstream services reachable without auth** — only via gateway in Docker network
+4. **Never retry declined payments** — decline is final
+5. **Must have concurrency test for idempotency** — ExecutorService firing N parallel requests
+6. **Money as BigDecimal only** — floating point for money = automatic fail
+
+## Testing Strategy
+
+- **Unit tests**: Payment state transitions, idempotency logic, validation (Mockito for bank client)
+- **Integration tests**: Testcontainers (Postgres + Kafka + Redis)
+  - Happy path end-to-end
+  - Idempotency: sequential duplicate, conflicting payload, concurrent race
+  - Ledger consumer idempotency under duplicate events
+  - Circuit breaker state transitions
+- **Security tests**: `@WebMvcTest` / `spring-security-test` — 401/403 matrix
+
+## Observability
+
+- **Correlation ID**: `X-Correlation-Id` header generated at gateway if absent, propagated to all downstream services and into Kafka headers. One request traceable: gateway → payment → Kafka → ledger.
+- **Structured JSON logs**: All services log in JSON format (Logback/Logstash encoder). Card data masked in all log output.
+- **MDC**: Correlation ID injected into SLF4J MDC — every log line includes it automatically.
+- **Actuator**: Health endpoints (`/actuator/health`) + circuit breaker metrics (`/actuator/circuitbreakers`) exposed. Full tracing/Grafana = stretch goal only.
+
+## Build & Run
+
+```bash
+# Build all modules
+./mvnw clean install
+
+# Run everything via Docker
+docker-compose up --build
+
+# Run tests for a specific module
+./mvnw verify -pl auth-service
+```
+
+## File Organization
+
+```
+sentinelpay-poc/
+├── pom.xml                    # Parent POM (BOM management)
+├── common-lib/                # Shared contracts
+├── auth-service/              # JWT auth + user management
+├── payment-service/           # Payment processing (core)
+├── ledger-service/            # Event-sourced ledger
+├── api-gateway/               # Edge routing + security
+├── mock-bank-service/         # Configurable bank stub
+├── docker-compose.yml         # Full-stack orchestration
+├── docs/adr/                  # Architecture Decision Records
+└── demo/                      # Demo scripts for 11 required scenarios
+```
+
+## Deliverables
+
+1. **Git repository** — mono-repo, meaningful commit history (not one giant commit)
+2. **`docker-compose.yml`** — one command brings up: gateway, auth, payment, ledger, mock bank, Kafka, Zookeeper, PostgreSQL, Redis
+3. **`README.md`** — architecture diagram (Mermaid), run instructions, demo instructions, known limitations
+4. **ADRs (minimum 3)**:
+   - Idempotency key storage & race-condition strategy
+   - Circuit breaker configuration & behavior-when-open choice
+   - Kafka partitioning & ordering strategy
+5. **Demo scripts** — curl/.http files for all 11 scenarios in the Required Demos section
+6. **Postman collection or `.http` files** for all endpoints
+
+## Priority Order (if time-constrained)
+
+1. **Idempotency** (20 pts) — sequential, conflicting, concurrent cases all safe
+2. **Circuit breaker** (15 pts) — correct config, demonstrated state transitions
+3. **Security** (15 pts) — gateway + defense in depth, role matrix correct
+4. **Test quality** (15 pts) — Testcontainers, concurrency test, security matrix
+5. **Kafka + outbox** (10 pts) — no lost events on crash, DLQ, partitioning
+6. **Data layer** (10 pts) — locking, state machine, append-only ledger
+7. **API Gateway** (5 pts) — rate limiting, service isolation
+8. **Code quality** (5 pts) — clean boundaries, error handling
+9. **ADRs/README/demos** (5 pts) — reproducible, well-reasoned
+
+## Required Demos (11 Scenarios)
+
+| # | Scenario | Expected |
+|---|----------|----------|
+| 1 | Happy path payment with valid JWT | 201 CAPTURED, ledger entry |
+| 2 | No/expired/tampered JWT | 401 at gateway |
+| 3 | USER reads other's payment; USER tries admin refund | 403 |
+| 4 | Retry same Idempotency-Key (sequential) | Same payment ID, one charge |
+| 5 | 20 concurrent requests, same key | Exactly one charge |
+| 6 | Same key, different payload | 409 Conflict |
+| 7 | Mock bank fails → requests | Circuit opens, fast 503s, recovery |
+| 8 | Mock bank 10s delay | Time limiter at 3s, bulkhead evidence |
+| 9 | Duplicate Kafka event | No duplicate ledger entry |
+| 10 | Kill after DB commit, before publish | Event arrives after restart (outbox) |
+| 11 | Burst 50 requests from one user | 429 rate limit |
+
+## API Contracts (Key Endpoints)
+
+- `POST /api/v1/auth/login` — public, returns JWT pair
+- `POST /api/v1/auth/register` — public, creates user
+- `POST /api/v1/auth/refresh` — public, rotates tokens
+- `POST /api/v1/payments` — requires `Idempotency-Key` header + Bearer JWT
+- `POST /api/v1/payments/{id}/refunds` — ADMIN only
+- `GET /api/v1/ledger/entries?paymentId=...` — payment history
+
+### Standard Error Response (all non-2xx)
+```json
+{
+  "timestamp": "2026-07-08T10:16:02Z",
+  "status": 409,
+  "errorCode": "IDEMPOTENCY_KEY_CONFLICT",
+  "message": "Idempotency-Key was already used with a different request payload",
+  "correlationId": "b3f2a1d0-11aa-42cd-9e77-5f0c8d2a4e61",
+  "path": "/api/v1/payments"
+}
+```

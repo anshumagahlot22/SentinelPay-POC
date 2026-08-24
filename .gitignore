@@ -1,0 +1,63 @@
+# Maven
+target/
+**/target/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+dependency-reduced-pom.xml
+buildNumber.properties
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+# IDE & Editor Files
+.idea/
+*.iws
+*.iml
+*.ipr
+out/
+**/out/
+.vscode/
+.classpath
+.project
+.settings/
+.springBeans
+.sts4-cache
+.apt_generated
+.factorypath
+
+# OS Generated
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+[Dd]esktop.ini
+
+# Logs & Diagnostics
+*.log
+logs/
+**/logs/
+
+# Secrets & Environment Variables (Never commit sensitive tokens or passwords)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+
+# Test & Testcontainers Artifacts
+test-output/
+reports/
+**/test-output/
+**/reports/
+
+# Docker Local Overrides
+docker-compose.override.yml

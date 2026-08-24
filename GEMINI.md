@@ -1,9 +1,9 @@
 # SentinelPay — AI Assistant Context (Gemini)
 
-> **⚠️ LIVING DOCUMENT — KEEP THIS FILE IN SYNC WITH THE CODEBASE**
+> **⚠️ LIVING DOCUMENT — KEEP THIS FILE & README.md IN SYNC WITH THE CODEBASE**
 >
 > This file is the single source of truth for AI assistants working on this project.
-> **You MUST update this file** whenever you make changes that affect:
+> **You MUST update this file and the main [README.md](./README.md)** whenever you make changes that affect:
 > - Module structure (new modules added/removed, port changes)
 > - Database schema (new tables, column changes, new migrations)
 > - API endpoints (new routes, changed contracts, new DTOs)

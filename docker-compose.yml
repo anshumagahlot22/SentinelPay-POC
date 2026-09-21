@@ -1,0 +1,87 @@
+version: '3.8'
+
+services:
+  # ============================================================================
+  # PostgreSQL: Multi-database instance for auth, payment, and ledger services
+  # ============================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinelpay-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${DB_USERNAME:-sentinelpay}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-sentinelpay}
+      POSTGRES_DB: sentinelpay_auth
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-sentinelpay} -d sentinelpay_auth"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sentinelpay-net
+
+  # ============================================================================
+  # Redis: Distributed cache & rate limiter for api-gateway
+  # ============================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: sentinelpay-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sentinelpay-net
+
+  # ============================================================================
+  # Apache Kafka & Zookeeper: Event bus for payment events
+  # ============================================================================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: sentinelpay-zookeeper
+    restart: unless-stopped
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - sentinelpay-net
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: sentinelpay-kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    networks:
+      - sentinelpay-net
+
+networks:
+  sentinelpay-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:

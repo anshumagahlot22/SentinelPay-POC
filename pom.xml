@@ -28,6 +28,7 @@
 
     <modules>
         <module>common-lib</module>
+        <module>auth-service</module>
     </modules>
 
     <dependencyManagement>

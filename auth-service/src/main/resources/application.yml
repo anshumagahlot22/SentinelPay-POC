@@ -1,0 +1,26 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: auth-service
+
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:sentinelpay_auth}
+    username: ${DB_USERNAME:sentinelpay}
+    password: ${DB_PASSWORD:sentinelpay}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+
+  jpa:
+    hibernate:
+      ddl-auto: validate   # Flyway owns schema — Hibernate only validates
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+    open-in-view: false     # Prevent lazy-loading leaks into controllers
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration

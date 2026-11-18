@@ -13,10 +13,10 @@ Build the auth-service — SentinelPay's identity provider — that issues signe
 
 | Phase | Scope | Status |
 |-------|-------|--------|
-| 1 | Database foundation (Flyway V1–V4, JPA entities, repositories, application.yml) | 🔄 In progress |
-| 2 | JWT & Security (JwtTokenProvider, JwtAuthenticationFilter, SecurityConfig) | ⏳ Pending |
-| 3 | Business logic (AuthService, UserService, DTOs, exceptions, GlobalExceptionHandler) | ⏳ Pending |
-| 4 | Controller + DataSeeder + TokenCleanupScheduler + Actuator | ⏳ Pending |
+| 1 | Database foundation (Flyway V1–V4, JPA entities, repositories, application.yml) | ✅ Completed |
+| 2 | JWT & Security (JwtTokenProvider, JwtAuthenticationFilter, SecurityConfig) | ✅ Completed |
+| 3 | Business logic (AuthService, DTOs, exceptions, GlobalExceptionHandler) | ✅ Completed |
+| 4 | Controller + DataSeeder + TokenCleanupScheduler + Actuator | ✅ Completed |
 | 5 | Dockerfile | ⏳ Pending |
 | 6 | Tests (unit + Testcontainers integration) | ⏳ Pending |
 

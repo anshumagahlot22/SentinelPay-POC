@@ -29,21 +29,21 @@ Client → api-gateway (JWT check, rate limit)
 
 ### Modules (Maven multi-module monorepo)
 
-| Module | Port | Purpose | Storage |
-|--------|------|---------|---------|
-| `common-lib` | — | Shared DTOs, enums, events, exceptions, utilities | — |
-| `auth-service` | 8081 | JWT issuance (login/register/refresh), user/role management | PostgreSQL (`sentinelpay_auth`) |
-| `payment-service` | 8082 | Payment processing, idempotency, circuit breaker, outbox publishing | PostgreSQL (`sentinelpay_payment`) |
-| `ledger-service` | 8083 | Kafka consumer, append-only transaction ledger, read API | PostgreSQL (`sentinelpay_ledger`) |
-| `api-gateway` | 8080 | Spring Cloud Gateway — JWT validation, rate limiting (Redis), routing, correlation IDs | — |
-| `mock-bank-service` | 8085 | Configurable mock bank (success/decline/slow/down) | — |
+| Module | Port | Purpose | Storage | Status |
+|--------|------|---------|---------|--------|
+| `common-lib` | — | Shared DTOs (`ApiError`), enums (`Role`), token utilities (`TokenHashUtil`), exception contracts | — | ✅ Implemented (Foundation) |
+| `auth-service` | 8081 | JWT issuance (login/register/refresh), user/role management, token cleanup | PostgreSQL (`sentinelpay_auth`) | ✅ Implemented (API & DB) |
+| `payment-service` | 8082 | Payment processing, idempotency, circuit breaker, outbox publishing | PostgreSQL (`sentinelpay_payment`) | 📋 Planned (Next Phase) |
+| `ledger-service` | 8083 | Kafka consumer, append-only transaction ledger, read API | PostgreSQL (`sentinelpay_ledger`) | 📋 Planned |
+| `api-gateway` | 8080 | Spring Cloud Gateway — JWT validation, rate limiting (Redis), routing, correlation IDs | — | 📋 Planned |
+| `mock-bank-service` | 8085 | Configurable mock bank (success/decline/slow/down) | — | 📋 Planned |
 
 ### Database Model (auth-service — 4-table RBAC)
 
 - `users` — identity (UUID PK, username, email, password_hash, enabled)
-- `roles` — role definitions (UUID PK, name UNIQUE, description) — seeded via Flyway migration
+- `roles` — role definitions (UUID PK, name UNIQUE, description) — seeded via Flyway migration V2
 - `user_roles` — join table (composite PK: user_id, role_id)
-- `refresh_tokens` — session management (token stored as SHA-256 hash, not plaintext)
+- `refresh_tokens` — session management (token stored as SHA-256 hash, not plaintext; with revocation flag and expiry)
 
 ### Key Technologies
 
@@ -52,10 +52,10 @@ Client → api-gateway (JWT check, rate limit)
 - **Spring Security** with JWT (jjwt 0.12.6, HS256 signing)
 - **Resilience4j** 2.2.0 (circuit breaker, time limiter, retry, bulkhead)
 - **Apache Kafka** for payment events
-- **PostgreSQL** with Flyway migrations (ddl-auto=validate)
-- **Redis** for API gateway rate limiting
+- **PostgreSQL 16** with Flyway migrations (`ddl-auto: validate`)
+- **Redis 7** for API gateway rate limiting
 - **Testcontainers** 1.20.1 for integration tests
-- **Docker Compose** for full-stack orchestration
+- **Docker Compose** for infrastructure orchestration
 
 ## Conventions & Patterns
 
@@ -92,6 +92,7 @@ CREATED → AUTHORIZED → CAPTURED → REFUNDED
 - Secrets via environment variables: `JWT_SECRET`, `DB_PASSWORD`, etc. — never hardcoded
 - Refresh tokens stored as SHA-256 hashes in DB (rotation with reuse detection)
 - BCrypt password hashing (strength 12)
+- Pre-seeded test accounts: `admin` (`Admin@123456`) and `user` (`User@123456`)
 
 ### Kafka
 - Topic: `payment-events`
@@ -142,15 +143,25 @@ CREATED → AUTHORIZED → CAPTURED → REFUNDED
 
 ## Build & Run
 
+### Current Running Mode (Infrastructure in Docker, Services via Maven/IDE)
 ```bash
-# Build all modules
+# 1. Start backing infrastructure (PostgreSQL, Redis, Kafka, Zookeeper)
+docker-compose up -d
+
+# 2. Build implemented modules
 ./mvnw clean install
 
-# Run everything via Docker
-docker-compose up --build
+# 3. Run auth-service
+./mvnw -pl auth-service spring-boot:run
 
-# Run tests for a specific module
-./mvnw verify -pl auth-service
+# Run tests for common-lib
+./mvnw test -pl common-lib
+```
+
+### Full-Stack Docker Mode (Target State upon completion of microservices)
+```bash
+# Orchestrates all microservice images + backing infrastructure
+docker-compose up --build
 ```
 
 ## File Organization
@@ -158,28 +169,33 @@ docker-compose up --build
 ```
 sentinelpay-poc/
 ├── pom.xml                    # Parent POM (BOM management)
-├── common-lib/                # Shared contracts
-├── auth-service/              # JWT auth + user management
-├── payment-service/           # Payment processing (core)
-├── ledger-service/            # Event-sourced ledger
-├── api-gateway/               # Edge routing + security
-├── mock-bank-service/         # Configurable bank stub
-├── docker-compose.yml         # Full-stack orchestration
-├── docs/adr/                  # Architecture Decision Records
-└── demo/                      # Demo scripts for 11 required scenarios
+├── docker-compose.yml         # Supporting infra (Postgres, Redis, Kafka, ZK)
+├── docs/                      # Global / cross-cutting system documentation
+│   ├── specifications/        # Assignment specifications & requirements
+│   └── adr/                   # [Planned] Architecture Decision Records
+├── common-lib/                # [Implemented] Shared contracts & utilities
+│   └── README.md              # Library contracts & exported packages
+├── auth-service/              # [Implemented] JWT auth + user management
+│   ├── README.md              # Service documentation & API quickstart
+│   └── docs/                  # Service-specific implementation plans & specs
+├── payment-service/           # [Planned] Payment processing (core)
+├── ledger-service/            # [Planned] Event-sourced ledger
+├── api-gateway/               # [Planned] Edge routing + security
+├── mock-bank-service/         # [Planned] Configurable bank stub
+└── demo/                      # [Planned] Demo scripts for 11 required scenarios
 ```
 
-## Deliverables
+## Deliverables & Progress Tracker
 
-1. **Git repository** — mono-repo, meaningful commit history (not one giant commit)
-2. **`docker-compose.yml`** — one command brings up: gateway, auth, payment, ledger, mock bank, Kafka, Zookeeper, PostgreSQL, Redis
-3. **`README.md`** — architecture diagram (Mermaid), run instructions, demo instructions, known limitations
+1. **Git repository** — mono-repo, incremental feature branch history
+2. **`docker-compose.yml`** — infrastructure containers running; application Dockerfiles pending module completion
+3. **`README.md`** — architecture diagram (Mermaid), current run & verification instructions, planned demos
 4. **ADRs (minimum 3)**:
-   - Idempotency key storage & race-condition strategy
-   - Circuit breaker configuration & behavior-when-open choice
-   - Kafka partitioning & ordering strategy
-5. **Demo scripts** — curl/.http files for all 11 scenarios in the Required Demos section
-6. **Postman collection or `.http` files** for all endpoints
+   - Idempotency key storage & race-condition strategy *(Planned)*
+   - Circuit breaker configuration & behavior-when-open choice *(Planned)*
+   - Kafka partitioning & ordering strategy *(Planned)*
+5. **Demo scripts** — curl/.http files for 11 required scenarios *(Planned)*
+6. **Postman collection or `.http` files** for all endpoints *(Auth service endpoints ready)*
 
 ## Priority Order (if time-constrained)
 
@@ -195,25 +211,29 @@ sentinelpay-poc/
 
 ## Required Demos (11 Scenarios)
 
-| # | Scenario | Expected |
-|---|----------|----------|
-| 1 | Happy path payment with valid JWT | 201 CAPTURED, ledger entry |
-| 2 | No/expired/tampered JWT | 401 at gateway |
-| 3 | USER reads other's payment; USER tries admin refund | 403 |
-| 4 | Retry same Idempotency-Key (sequential) | Same payment ID, one charge |
-| 5 | 20 concurrent requests, same key | Exactly one charge |
-| 6 | Same key, different payload | 409 Conflict |
-| 7 | Mock bank fails → requests | Circuit opens, fast 503s, recovery |
-| 8 | Mock bank 10s delay | Time limiter at 3s, bulkhead evidence |
-| 9 | Duplicate Kafka event | No duplicate ledger entry |
-| 10 | Kill after DB commit, before publish | Event arrives after restart (outbox) |
-| 11 | Burst 50 requests from one user | 429 rate limit |
+| # | Scenario | Expected | Status |
+|---|----------|----------|--------|
+| 1 | Happy path payment with valid JWT | 201 CAPTURED, ledger entry | 📋 Planned |
+| 2 | No/expired/tampered JWT | 401 at gateway | 📋 Planned |
+| 3 | USER reads other's payment; USER tries admin refund | 403 | 📋 Planned |
+| 4 | Retry same Idempotency-Key (sequential) | Same payment ID, one charge | 📋 Planned |
+| 5 | 20 concurrent requests, same key | Exactly one charge | 📋 Planned |
+| 6 | Same key, different payload | 409 Conflict | 📋 Planned |
+| 7 | Mock bank fails → requests | Circuit opens, fast 503s, recovery | 📋 Planned |
+| 8 | Mock bank 10s delay | Time limiter at 3s, bulkhead evidence | 📋 Planned |
+| 9 | Duplicate Kafka event | No duplicate ledger entry | 📋 Planned |
+| 10 | Kill after DB commit, before publish | Event arrives after restart (outbox) | 📋 Planned |
+| 11 | Burst 50 requests from one user | 429 rate limit | 📋 Planned |
 
 ## API Contracts (Key Endpoints)
 
-- `POST /api/v1/auth/login` — public, returns JWT pair
-- `POST /api/v1/auth/register` — public, creates user
-- `POST /api/v1/auth/refresh` — public, rotates tokens
+### Implemented (`auth-service` :8081)
+- `POST /api/v1/auth/register` — public, creates user with `ROLE_USER`
+- `POST /api/v1/auth/login` — public, returns JWT access token (15m) + refresh token (7d)
+- `POST /api/v1/auth/refresh` — public, rotates refresh token with reuse detection
+- `GET /actuator/health` — service health check
+
+### Planned Downstream Endpoints
 - `POST /api/v1/payments` — requires `Idempotency-Key` header + Bearer JWT
 - `POST /api/v1/payments/{id}/refunds` — ADMIN only
 - `GET /api/v1/ledger/entries?paymentId=...` — payment history

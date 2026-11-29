@@ -29,6 +29,7 @@
     <modules>
         <module>common-lib</module>
         <module>auth-service</module>
+        <module>payment-service</module>
     </modules>
 
     <dependencyManagement>

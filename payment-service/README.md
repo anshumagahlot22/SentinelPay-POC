@@ -27,6 +27,7 @@ The core of SentinelPay. It accepts payment requests, enforces idempotency so a 
 | `V3__create_outbox_table.sql` | `outbox` | Transactional outbox: `event_type`, JSONB `payload`, `processed` flag, partial index on unprocessed rows |
 | `V4__add_payment_request_details.sql` | `payments` + 3 columns | `merchant_order_id` (indexed), `description`, `brand` |
 | `V5__add_payment_failure_reason.sql` | `payments` + 1 column | `failure_reason`, set only when a payment is DECLINED or FAILED |
+| `V6__idempotency_key_ttl_and_status.sql` | `idempotency_keys` | Adds `expires_at` (24h TTL, indexed); `status` limited to `PENDING / COMPLETED / FAILED` by a CHECK constraint; drops a redundant index |
 
 All timestamps are `TIMESTAMPTZ`. All primary keys are UUIDs, except `outbox.id` (`BIGSERIAL`, used for ordering).
 
@@ -36,18 +37,35 @@ All timestamps are `TIMESTAMPTZ`. All primary keys are UUIDs, except `outbox.id`
 
 ```
 CREATED ──► AUTHORIZED ──► CAPTURED ──► REFUNDED
-   │             │
-   ▼             ▼
- FAILED       DECLINED
+  │  │           │
+  │  ▼           ▼
+  │ DECLINED   FAILED
+  ▼
+FAILED
 ```
 
-- The rules live in `PaymentStatus.canTransitionTo(...)`.
+| From | Allowed next states | Why |
+|---|---|---|
+| `CREATED` | `AUTHORIZED`, `DECLINED`, `FAILED` | The bank either approves, refuses (decline), or can't be reached (timeout, circuit open, 5xx) |
+| `AUTHORIZED` | `CAPTURED`, `FAILED` | Capture succeeds, or an infrastructure error happens before capture |
+| `CAPTURED` | `REFUNDED` | Admin refund |
+| `DECLINED`, `FAILED`, `REFUNDED` | *none* | Terminal |
+
+- The rules live in `PaymentStatus.canTransitionTo(...)`. `PaymentStatusTest` checks all 36 (from, to) pairs.
+- The mock bank approves and captures in one call, so on approval the service runs `authorize()` then `capture()`.
 - Every status change on the `Payment` entity goes through one private method, `transitionTo(...)`. An illegal move throws `InvalidStateTransitionException`, which the API returns as **409 `INVALID_STATE_TRANSITION`**.
 - `decline(reason)` and `fail(reason)` also store a `failureReason`.
 - **DECLINED is final and must never be retried.** FAILED means an internal problem, such as a timeout or an open circuit.
 - `Payment` has a `@Version` field, so concurrent updates (for example a refund racing a capture) cannot silently overwrite each other.
 
-> **Open decision:** a bank decline normally happens *instead of* authorization (`CREATED → DECLINED`), and a timeout can happen after authorization (`AUTHORIZED → FAILED`). Neither move is allowed by the current rules. Settle this before writing the payment business logic.
+### Idempotency key lifecycle (`IdempotencyStatus`)
+| Status | Meaning | A retry with the same key and payload gets |
+|---|---|---|
+| `PENDING` | Key claimed; the bank call is in flight | 409 `IDEMPOTENCY_REQUEST_IN_PROGRESS` |
+| `COMPLETED` | Payment reached a final result | The stored payment (no new charge) |
+| `FAILED` | Processing crashed mid-flight (set by the cleanup job) | To be decided in step 2c |
+
+Keys expire **24 hours** after creation (`expires_at`). `IdempotencyKeyRepository.deleteExpired(now)` removes expired keys; the scheduled job that calls it isn't built yet.
 
 ---
 
@@ -57,7 +75,7 @@ CREATED ──► AUTHORIZED ──► CAPTURED ──► REFUNDED
 com.sentinelpay.payment
 ├── PaymentServiceApplication
 ├── entity/       Payment, IdempotencyKey, Outbox
-├── enums/        PaymentStatus (state machine)
+├── enums/        PaymentStatus (state machine), IdempotencyStatus
 ├── repository/   PaymentRepository, IdempotencyKeyRepository, OutboxRepository
 ├── dto/          PaymentRequest (+ nested PaymentMethod), PaymentResponse, RefundResponse
 ├── exception/    GlobalExceptionHandler + IdempotencyConflictException,
@@ -114,7 +132,7 @@ Missing or invalid JWT → **401 `AUTHENTICATION_REQUIRED`** (from `SecurityConf
 
 | # | Scope | Status |
 |---|---|---|
-| 1 | Flyway V1–V5, entities, repositories, `PaymentStatus` state machine | ✅ Done |
+| 1 | Flyway V1–V6, entities, repositories, `PaymentStatus` state machine, idempotency key TTL | ✅ Done |
 | 2 | DTOs, `GlobalExceptionHandler`, domain exceptions | ✅ Done |
 | 3 | JWT security (defense in depth) + correlation ID filter | ✅ Done |
 | 4 | `PaymentController` + `PaymentService` with idempotency (sequential, conflict, concurrent race) | 📋 Next |
@@ -127,7 +145,9 @@ Missing or invalid JWT → **401 `AUTHENTICATION_REQUIRED`** (from `SecurityConf
 ### Tests today
 | Test | Covers |
 |---|---|
+| `enums/PaymentStatusTest` | All 36 (from, to) transition pairs; DECLINED is terminal |
 | `entity/PaymentTest` | Legal and illegal state transitions, `failureReason`, `PaymentResponse` never leaking the card token |
+| `entity/IdempotencyKeyTest` | Starts PENDING, 24h expiry boundary, payload-hash matching, status changes |
 | `security/JwtTokenValidatorTest` | Valid, expired, tampered and malformed tokens; short-secret rejection |
 | `security/SecurityConfigTest` | `@WebMvcTest` 401/403 matrix, `ApiError` body, correlation ID header |
 

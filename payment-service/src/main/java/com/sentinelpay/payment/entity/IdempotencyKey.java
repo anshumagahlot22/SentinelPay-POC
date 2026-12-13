@@ -1,7 +1,10 @@
 package com.sentinelpay.payment.entity;
 
+import com.sentinelpay.payment.enums.IdempotencyStatus;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
@@ -9,9 +12,16 @@ import jakarta.persistence.Table;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 
+/**
+ * Guard row for one {@code Idempotency-Key}. The primary key on {@code idempotency_key} is what
+ * guarantees exactly-once processing: when concurrent requests insert the same key,
+ * PostgreSQL lets exactly one insert succeed.
+ */
 @Entity
 @Table(name = "idempotency_keys")
 public class IdempotencyKey {
@@ -23,14 +33,19 @@ public class IdempotencyKey {
     @Column(name = "payment_id", nullable = false, columnDefinition = "UUID")
     private UUID paymentId;
 
+    /** SHA-256 (hex) of the canonical request payload; detects "same key, different payload". */
     @Column(nullable = false, length = 64)
     private String payloadHash;
 
+    @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
-    private String status;   // PENDING | CHARGED | CONFLICT
+    private IdempotencyStatus status;
 
     private Instant createdAt;
     private Instant updatedAt;
+
+    @Column(name = "expires_at", nullable = false)
+    private Instant expiresAt;
 
     @Column(name = "created_by", columnDefinition = "UUID")
     private UUID createdBy;
@@ -42,45 +57,56 @@ public class IdempotencyKey {
         // JPA requires no-arg constructor
     }
 
-    public IdempotencyKey(UUID idempotencyKey, UUID paymentId, String payloadHash, String status) {
-        this.idempotencyKey = idempotencyKey;
-        this.paymentId = paymentId;
-        this.payloadHash = payloadHash;
-        this.status = status;
-        this.createdAt = Instant.now();
-        this.updatedAt = Instant.now();
+    /**
+     * Creates a freshly claimed key in {@link IdempotencyStatus#PENDING} state.
+     *
+     * @param ttl how long the key is remembered; a retry after expiry is treated as a new request
+     */
+    public IdempotencyKey(UUID idempotencyKey, UUID paymentId, String payloadHash, Duration ttl) {
+        this.idempotencyKey = Objects.requireNonNull(idempotencyKey, "idempotencyKey");
+        this.paymentId = Objects.requireNonNull(paymentId, "paymentId");
+        this.payloadHash = Objects.requireNonNull(payloadHash, "payloadHash");
+        this.status = IdempotencyStatus.PENDING;
+        Instant now = Instant.now();
+        this.createdAt = now;
+        this.updatedAt = now;
+        this.expiresAt = now.plus(Objects.requireNonNull(ttl, "ttl"));
     }
 
-    public void markCharged() {
-        this.status = "CHARGED";
-        this.updatedAt = Instant.now();
+    /** The payment reached a final result; retries now get the stored result back. */
+    public void markCompleted() {
+        this.status = IdempotencyStatus.COMPLETED;
     }
 
-    public void markConflict() {
-        this.status = "CONFLICT";
-        this.updatedAt = Instant.now();
+    /** Processing never finished (e.g. crash mid-flight); set by the stale-key cleanup job. */
+    public void markFailed() {
+        this.status = IdempotencyStatus.FAILED;
     }
 
-    public void markPending() {
-        this.status = "PENDING";
-        this.updatedAt = Instant.now();
+    /** True if a retry with the same payload is for the same request (hashes are hex, case-insensitive). */
+    public boolean matchesPayload(String otherPayloadHash) {
+        return payloadHash.equalsIgnoreCase(otherPayloadHash);
+    }
+
+    public boolean isExpired(Instant now) {
+        return !now.isBefore(expiresAt);
     }
 
     public UUID getIdempotencyKey() { return idempotencyKey; }
     public UUID getPaymentId() { return paymentId; }
     public String getPayloadHash() { return payloadHash; }
-    public String getStatus() { return status; }
+    public IdempotencyStatus getStatus() { return status; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }
+    public Instant getExpiresAt() { return expiresAt; }
     public UUID getCreatedBy() { return createdBy; }
     public UUID getUpdatedBy() { return updatedBy; }
 
     @PrePersist
     protected void onCreate() {
-        this.createdAt = Instant.now();
-        this.updatedAt = Instant.now();
+        // createdAt/expiresAt are set in the constructor so the TTL is measured from the same instant
         this.createdBy = resolveCurrentUserId();
-        this.updatedBy = resolveCurrentUserId();
+        this.updatedBy = this.createdBy;
     }
 
     @PreUpdate
@@ -96,7 +122,7 @@ public class IdempotencyKey {
                 return UUID.fromString(principal);
             }
         } catch (Exception ignored) {
-            // ignored
+            // principal is not a UUID (e.g. anonymous) — audit column stays null
         }
         return null;
     }

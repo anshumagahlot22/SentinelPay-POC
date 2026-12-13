@@ -3,16 +3,24 @@ package com.sentinelpay.payment.enums;
 /**
  * Payment lifecycle state machine.
  *
- * Transitions (per POC requirement / CLAUDE.md):
- *   CREATED -> AUTHORIZED -> CAPTURED -> REFUNDED
- *                   |
- *                   +-> DECLINED
- *                   |
- *                   +-> FAILED
+ * <pre>
+ *   CREATED ──► AUTHORIZED ──► CAPTURED ──► REFUNDED
+ *      │  │          │
+ *      │  ▼          ▼
+ *      │ DECLINED  FAILED
+ *      ▼
+ *    FAILED
+ * </pre>
+ *
+ * <ul>
+ *   <li>{@code CREATED → DECLINED}: the bank refuses the charge instead of authorizing it.
+ *       DECLINED is final — a declined payment is never retried (hard constraint).</li>
+ *   <li>{@code CREATED → FAILED}: the bank could not be reached (timeout, circuit open, 5xx).</li>
+ *   <li>{@code AUTHORIZED → FAILED}: an infrastructure error after authorization, before capture.</li>
+ *   <li>{@code CAPTURED → REFUNDED}: admin refund.</li>
+ * </ul>
  *
  * Terminal states: DECLINED, FAILED, REFUNDED.
- * DECLINED is final — never retry a declined payment (hard constraint).
- * FAILED is internal-error terminal for the POC flow (retry deferred).
  */
 public enum PaymentStatus {
 
@@ -25,9 +33,9 @@ public enum PaymentStatus {
 
     public boolean canTransitionTo(PaymentStatus next) {
         return switch (this) {
-            case CREATED -> next == PaymentStatus.AUTHORIZED || next == PaymentStatus.FAILED;
-            case AUTHORIZED -> next == PaymentStatus.CAPTURED || next == PaymentStatus.DECLINED;
-            case CAPTURED -> next == PaymentStatus.REFUNDED;
+            case CREATED -> next == AUTHORIZED || next == DECLINED || next == FAILED;
+            case AUTHORIZED -> next == CAPTURED || next == FAILED;
+            case CAPTURED -> next == REFUNDED;
             case DECLINED, FAILED, REFUNDED -> false;
         };
     }

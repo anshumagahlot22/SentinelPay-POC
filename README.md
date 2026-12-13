@@ -51,7 +51,7 @@ The platform is designed as a multi-module Maven monorepo. Current implementatio
 |---|---|---|---|---|
 | [`common-lib`](./common-lib) | — | Shared DTOs (`ApiError`), enums (`Role`), utilities (`TokenHashUtil`, `CardMaskingUtil`) | None | ✅ **Foundation Implemented** |
 | [`auth-service`](./auth-service) | `8081` | Issues JWT pairs, 4-table RBAC (`users`, `roles`, `user_roles`, `refresh_tokens`), refresh token rotation with reuse detection, scheduled token cleanup | PostgreSQL (`sentinelpay_auth`) | ✅ **Implemented (API & DB)**, tests & Dockerfile pending |
-| [`payment-service`](./payment-service) | `8082` | Payment processing, DB-enforced idempotency, Resilience4j bank call wrapper, transactional outbox publishing | PostgreSQL (`sentinelpay_payment`) | 🟡 **In Progress**: schema (Flyway V1–V5), state machine, DTOs, error handling and JWT security done; payment endpoints & business logic next |
+| [`payment-service`](./payment-service) | `8082` | Payment processing, DB-enforced idempotency, Resilience4j bank call wrapper, transactional outbox publishing | PostgreSQL (`sentinelpay_payment`) | 🟡 **In Progress**: schema (Flyway V1–V6), state machine, DTOs, error handling and JWT security done; payment endpoints & business logic next |
 | `ledger-service` | `8083` | Kafka consumer, deduplication via event UUID, append-only transaction ledger, read API | PostgreSQL (`sentinelpay_ledger`) | 📋 *Planned* |
 | `api-gateway` | `8080` | Spring Cloud Gateway edge router, Redis rate limiting, correlation ID injection, edge JWT verification | None | 📋 *Planned* |
 | `mock-bank-service` | `8085` | Simulates a banking gateway with configurable behaviors (Success, Decline, Latency/Delay, 5xx outages) | None | 📋 *Planned* |
@@ -200,7 +200,7 @@ curl -X POST http://localhost:8081/api/v1/auth/refresh \
 | Module | Tests |
 |---|---|
 | `common-lib` | `ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest` |
-| `payment-service` | `PaymentTest` (state machine, no card-token leak), `JwtTokenValidatorTest` (valid/expired/tampered tokens), `SecurityConfigTest` (401/403 matrix) |
+| `payment-service` | `PaymentStatusTest` (full transition matrix), `PaymentTest` (state machine, no card-token leak), `IdempotencyKeyTest` (TTL), `JwtTokenValidatorTest` (valid/expired/tampered tokens), `SecurityConfigTest` (401/403 matrix) |
 | `auth-service` | *None yet* |
 
 Testcontainers integration tests and the idempotency concurrency test arrive with the payment business logic.

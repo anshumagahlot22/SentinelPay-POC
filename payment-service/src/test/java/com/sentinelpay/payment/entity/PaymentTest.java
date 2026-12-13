@@ -32,14 +32,24 @@ class PaymentTest {
     }
 
     @Test
-    void decline_fromAuthorized_setsStatusAndReason() {
+    void decline_fromCreated_setsStatusAndReason() {
         Payment payment = newPayment();
-        payment.authorize();
 
         payment.decline("Insufficient funds");
 
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.DECLINED);
         assertThat(payment.getFailureReason()).isEqualTo("Insufficient funds");
+    }
+
+    @Test
+    void decline_afterAuthorized_throws() {
+        Payment payment = newPayment();
+        payment.authorize();
+
+        assertThatThrownBy(() -> payment.decline("too late"))
+                .isInstanceOf(InvalidStateTransitionException.class)
+                .hasMessageContaining("AUTHORIZED to DECLINED");
+        assertThat(payment.getFailureReason()).isNull();
     }
 
     @Test
@@ -50,6 +60,27 @@ class PaymentTest {
 
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(payment.getFailureReason()).isEqualTo("Bank timeout");
+    }
+
+    @Test
+    void fail_fromAuthorized_setsStatusAndReason() {
+        Payment payment = newPayment();
+        payment.authorize();
+
+        payment.fail("Capture timed out");
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(payment.getFailureReason()).isEqualTo("Capture timed out");
+    }
+
+    @Test
+    void decline_fromDeclined_throws_declineIsFinal() {
+        Payment payment = newPayment();
+        payment.decline("Insufficient funds");
+
+        assertThatThrownBy(payment::authorize)
+                .isInstanceOf(InvalidStateTransitionException.class);
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.DECLINED);
     }
 
     @Test

@@ -45,10 +45,10 @@ Client → api-gateway (JWT check, rate limit)
 - `user_roles` — join table (composite PK: user_id, role_id)
 - `refresh_tokens` — session management (token stored as SHA-256 hash, not plaintext; with revocation flag and expiry)
 
-### Database Model (payment-service — Flyway V1–V5)
+### Database Model (payment-service — Flyway V1–V6)
 
 - `payments` — UUID PK, user_id, amount `NUMERIC(19,4)`, currency, status (enum as STRING), card_token, masked_card, correlation_id, merchant_order_id (V4, indexed), description (V4), brand (V4), failure_reason (V5), `version` (`@Version` optimistic lock), audit columns
-- `idempotency_keys` — idempotency_key UUID PK, payment_id (NOT NULL, FK → payments), payload_hash (SHA-256), status (default `PENDING`). No `expires_at` yet: the TTL/cleanup strategy is still undecided
+- `idempotency_keys` — idempotency_key UUID PK (its uniqueness is the exactly-once guarantee), payment_id (NOT NULL, FK → payments; the payment row is inserted first in the same transaction), payload_hash (SHA-256), status (`IdempotencyStatus`: `PENDING | COMPLETED | FAILED`, CHECK constraint, V6), expires_at (V6, indexed; created_at + 24h TTL)
 - `outbox` — BIGSERIAL id, event_type, JSONB payload, processed flag (partial index on unprocessed rows)
 
 ### Key Technologies
@@ -82,13 +82,18 @@ Client → api-gateway (JWT check, rate limit)
 
 ### Payment State Machine
 ```
-CREATED → AUTHORIZED → CAPTURED → REFUNDED
-                     ↘ DECLINED
-         ↘ FAILED
+CREATED ──► AUTHORIZED ──► CAPTURED ──► REFUNDED
+  │  │           │
+  │  ▼           ▼
+  │ DECLINED   FAILED
+  ▼
+FAILED
 ```
+- Allowed: `CREATED → AUTHORIZED | DECLINED | FAILED`, `AUTHORIZED → CAPTURED | FAILED`, `CAPTURED → REFUNDED`. DECLINED, FAILED and REFUNDED are terminal
+- The mock bank approves and captures in one call, so on approval the service runs `authorize()` then `capture()`
+- `PaymentStatusTest` asserts the full 6x6 transition matrix
 - Rules live in `PaymentStatus.canTransitionTo(...)`. Every `Payment` status method (`authorize`, `capture`, `decline(reason)`, `fail(reason)`, `refund`) goes through the private `Payment.transitionTo(...)`, which throws `InvalidStateTransitionException` (→ 409 `INVALID_STATE_TRANSITION`) on an illegal move
 - `decline(reason)` / `fail(reason)` store `failureReason` (exposed in `PaymentResponse`)
-- **Open decision:** current rules allow DECLINED only from AUTHORIZED and FAILED only from CREATED. A bank decline normally arrives while the payment is CREATED, so revisit this before writing `PaymentService`
 - `DECLINED`: Bank rejected — **never retry**
 - `FAILED`: Internal error (timeout, circuit breaker) — may be retryable
 - `REFUNDED`: Only from `CAPTURED`, admin-only, partial refunds allowed
@@ -144,7 +149,7 @@ CREATED → AUTHORIZED → CAPTURED → REFUNDED
 
 ### Tests that exist today
 - `common-lib`: `ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest`
-- `payment-service`: `PaymentTest` (state transitions, no card-token leak), `JwtTokenValidatorTest`, `SecurityConfigTest` (401/403 matrix)
+- `payment-service`: `PaymentStatusTest` (full transition matrix), `PaymentTest` (entity transitions, no card-token leak), `IdempotencyKeyTest` (TTL, payload match), `JwtTokenValidatorTest`, `SecurityConfigTest` (401/403 matrix)
 - `auth-service`: none yet
 - Not yet written: Testcontainers integration tests and the idempotency concurrency test (a hard requirement)
 
@@ -200,7 +205,7 @@ sentinelpay-poc/
 ├── payment-service/           # [In progress] Payment processing (core)
 │   ├── README.md              # Schema, state machine, DTOs, security, progress table
 │   └── src/main/java/com/sentinelpay/payment/
-│       ├── entity/  enums/  repository/   # Payment, IdempotencyKey, Outbox, PaymentStatus
+│       ├── entity/  enums/  repository/   # Payment, IdempotencyKey, Outbox, PaymentStatus, IdempotencyStatus
 │       ├── dto/                           # PaymentRequest, PaymentResponse, RefundResponse
 │       ├── exception/                     # GlobalExceptionHandler + domain exceptions
 │       └── security/                      # SecurityConfig, JWT filter/validator, CorrelationIdFilter
@@ -225,8 +230,7 @@ sentinelpay-poc/
 ## Known Gaps & Open Decisions (current code)
 
 - **Hardcoded secret fallback:** `jwt.secret: ${JWT_SECRET:my-super-secret...}` in both `auth-service` and `payment-service` `application.yml`. This violates "nothing hardcoded"; remove the default before submission
-- **Idempotency table:** no `expires_at`/TTL column yet. `payment_id NOT NULL` forces the payment row to be inserted before the key row, so the concurrency strategy must account for that. `idx_idempotency_keys_key` duplicates the PK index
-- **State machine:** see "Open decision" under Payment State Machine
+- **Idempotency cleanup jobs not built yet:** `IdempotencyKeyRepository.deleteExpired(now)` (TTL) and `findStaleByStatusAndCreatedAtBefore(PENDING, cutoff)` (crash recovery) exist, but no `@Scheduled` job calls them yet
 - **`RefundResponse`** still exposes `userId`; `RefundRequest` doesn't exist yet
 - **Unknown routes in payment-service** likely return 500 instead of 404 (the catch-all `Exception` handler would catch `NoResourceFoundException`; not tested)
 - **Docs/ADRs:** `docs/adr/` is empty; no `demo/` scripts or `.http` files yet

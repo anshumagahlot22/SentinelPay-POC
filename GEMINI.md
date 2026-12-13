@@ -31,9 +31,9 @@ Client → api-gateway (JWT check, rate limit)
 
 | Module | Port | Purpose | Storage | Status |
 |--------|------|---------|---------|--------|
-| `common-lib` | — | Shared DTOs (`ApiError`), enums (`Role`), token utilities (`TokenHashUtil`), exception contracts | — | ✅ Implemented (Foundation) |
-| `auth-service` | 8081 | JWT issuance (login/register/refresh), user/role management, token cleanup | PostgreSQL (`sentinelpay_auth`) | ✅ Implemented (API & DB) |
-| `payment-service` | 8082 | Payment processing, idempotency, circuit breaker, outbox publishing | PostgreSQL (`sentinelpay_payment`) | 📋 Planned (Next Phase) |
+| `common-lib` | — | Shared DTOs (`ApiError`), enums (`Role`), utilities (`TokenHashUtil`, `CardMaskingUtil`) | — | ✅ Implemented (Foundation, tested) |
+| `auth-service` | 8081 | JWT issuance (login/register/refresh), user/role management, token cleanup | PostgreSQL (`sentinelpay_auth`) | ✅ Implemented (API & DB). ⚠️ No tests, no Dockerfile |
+| `payment-service` | 8082 | Payment processing, idempotency, circuit breaker, outbox publishing | PostgreSQL (`sentinelpay_payment`) | 🟡 In progress: schema, entities, state machine, DTOs, error handling, JWT security done. **No endpoints / business logic yet** |
 | `ledger-service` | 8083 | Kafka consumer, append-only transaction ledger, read API | PostgreSQL (`sentinelpay_ledger`) | 📋 Planned |
 | `api-gateway` | 8080 | Spring Cloud Gateway — JWT validation, rate limiting (Redis), routing, correlation IDs | — | 📋 Planned |
 | `mock-bank-service` | 8085 | Configurable mock bank (success/decline/slow/down) | — | 📋 Planned |
@@ -44,6 +44,12 @@ Client → api-gateway (JWT check, rate limit)
 - `roles` — role definitions (UUID PK, name UNIQUE, description) — seeded via Flyway migration V2
 - `user_roles` — join table (composite PK: user_id, role_id)
 - `refresh_tokens` — session management (token stored as SHA-256 hash, not plaintext; with revocation flag and expiry)
+
+### Database Model (payment-service — Flyway V1–V5)
+
+- `payments` — UUID PK, user_id, amount `NUMERIC(19,4)`, currency, status (enum as STRING), card_token, masked_card, correlation_id, merchant_order_id (V4, indexed), description (V4), brand (V4), failure_reason (V5), `version` (`@Version` optimistic lock), audit columns
+- `idempotency_keys` — idempotency_key UUID PK, payment_id (NOT NULL, FK → payments), payload_hash (SHA-256), status (default `PENDING`). No `expires_at` yet: the TTL/cleanup strategy is still undecided
+- `outbox` — BIGSERIAL id, event_type, JSONB payload, processed flag (partial index on unprocessed rows)
 
 ### Key Technologies
 
@@ -80,7 +86,9 @@ CREATED → AUTHORIZED → CAPTURED → REFUNDED
                      ↘ DECLINED
          ↘ FAILED
 ```
-- Valid transitions enforced at the enum level — invalid transitions throw `IllegalStateException`
+- Rules live in `PaymentStatus.canTransitionTo(...)`. Every `Payment` status method (`authorize`, `capture`, `decline(reason)`, `fail(reason)`, `refund`) goes through the private `Payment.transitionTo(...)`, which throws `InvalidStateTransitionException` (→ 409 `INVALID_STATE_TRANSITION`) on an illegal move
+- `decline(reason)` / `fail(reason)` store `failureReason` (exposed in `PaymentResponse`)
+- **Open decision:** current rules allow DECLINED only from AUTHORIZED and FAILED only from CREATED. A bank decline normally arrives while the payment is CREATED, so revisit this before writing `PaymentService`
 - `DECLINED`: Bank rejected — **never retry**
 - `FAILED`: Internal error (timeout, circuit breaker) — may be retryable
 - `REFUNDED`: Only from `CAPTURED`, admin-only, partial refunds allowed
@@ -134,6 +142,12 @@ CREATED → AUTHORIZED → CAPTURED → REFUNDED
   - Circuit breaker state transitions
 - **Security tests**: `@WebMvcTest` / `spring-security-test` — 401/403 matrix
 
+### Tests that exist today
+- `common-lib`: `ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest`
+- `payment-service`: `PaymentTest` (state transitions, no card-token leak), `JwtTokenValidatorTest`, `SecurityConfigTest` (401/403 matrix)
+- `auth-service`: none yet
+- Not yet written: Testcontainers integration tests and the idempotency concurrency test (a hard requirement)
+
 ## Observability
 
 - **Correlation ID**: `X-Correlation-Id` header generated at gateway if absent, propagated to all downstream services and into Kafka headers. One request traceable: gateway → payment → Kafka → ledger.
@@ -154,8 +168,13 @@ docker-compose up -d
 # 3. Run auth-service
 ./mvnw -pl auth-service spring-boot:run
 
-# Run tests for common-lib
-./mvnw test -pl common-lib
+# 4. Run payment-service (only /actuator/health is useful until endpoints exist)
+#    JWT_SECRET must be identical for auth-service and payment-service
+./mvnw -pl payment-service spring-boot:run
+
+# Run all tests / one module's tests
+./mvnw test
+./mvnw test -pl payment-service -am
 ```
 
 ### Full-Stack Docker Mode (Target State upon completion of microservices)
@@ -178,7 +197,13 @@ sentinelpay-poc/
 ├── auth-service/              # [Implemented] JWT auth + user management
 │   ├── README.md              # Service documentation & API quickstart
 │   └── docs/                  # Service-specific implementation plans & specs
-├── payment-service/           # [Planned] Payment processing (core)
+├── payment-service/           # [In progress] Payment processing (core)
+│   ├── README.md              # Schema, state machine, DTOs, security, progress table
+│   └── src/main/java/com/sentinelpay/payment/
+│       ├── entity/  enums/  repository/   # Payment, IdempotencyKey, Outbox, PaymentStatus
+│       ├── dto/                           # PaymentRequest, PaymentResponse, RefundResponse
+│       ├── exception/                     # GlobalExceptionHandler + domain exceptions
+│       └── security/                      # SecurityConfig, JWT filter/validator, CorrelationIdFilter
 ├── ledger-service/            # [Planned] Event-sourced ledger
 ├── api-gateway/               # [Planned] Edge routing + security
 ├── mock-bank-service/         # [Planned] Configurable bank stub
@@ -196,6 +221,15 @@ sentinelpay-poc/
    - Kafka partitioning & ordering strategy *(Planned)*
 5. **Demo scripts** — curl/.http files for 11 required scenarios *(Planned)*
 6. **Postman collection or `.http` files** for all endpoints *(Auth service endpoints ready)*
+
+## Known Gaps & Open Decisions (current code)
+
+- **Hardcoded secret fallback:** `jwt.secret: ${JWT_SECRET:my-super-secret...}` in both `auth-service` and `payment-service` `application.yml`. This violates "nothing hardcoded"; remove the default before submission
+- **Idempotency table:** no `expires_at`/TTL column yet. `payment_id NOT NULL` forces the payment row to be inserted before the key row, so the concurrency strategy must account for that. `idx_idempotency_keys_key` duplicates the PK index
+- **State machine:** see "Open decision" under Payment State Machine
+- **`RefundResponse`** still exposes `userId`; `RefundRequest` doesn't exist yet
+- **Unknown routes in payment-service** likely return 500 instead of 404 (the catch-all `Exception` handler would catch `NoResourceFoundException`; not tested)
+- **Docs/ADRs:** `docs/adr/` is empty; no `demo/` scripts or `.http` files yet
 
 ## Priority Order (if time-constrained)
 
@@ -232,6 +266,12 @@ sentinelpay-poc/
 - `POST /api/v1/auth/login` — public, returns JWT access token (15m) + refresh token (7d)
 - `POST /api/v1/auth/refresh` — public, rotates refresh token with reuse detection
 - `GET /actuator/health` — service health check
+
+### `payment-service` (:8082): security, DTOs and error handling in place, no endpoints yet
+- `GET /actuator/health`: the only working endpoint
+- `PaymentRequest` / `PaymentResponse` records match spec §3.7. `PaymentResponse` exposes only `maskedCard` (never `cardToken`, `userId` or `version`); build it with `PaymentResponse.from(payment)`
+- Error codes: `IDEMPOTENCY_KEY_CONFLICT` (409), `INVALID_STATE_TRANSITION` (409), `PAYMENT_NOT_FOUND` (404), `ACCESS_DENIED` (403), `AUTHENTICATION_REQUIRED` (401), `VALIDATION_FAILED` / `MISSING_REQUIRED_HEADER` / `MALFORMED_REQUEST` (400), `INTERNAL_ERROR` (500)
+- The JWT principal is the user's UUID string (from the `userId` claim); roles come from the `roles` claim
 
 ### Planned Downstream Endpoints
 - `POST /api/v1/payments` — requires `Idempotency-Key` header + Bearer JWT

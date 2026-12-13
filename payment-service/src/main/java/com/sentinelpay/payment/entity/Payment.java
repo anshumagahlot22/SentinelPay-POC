@@ -1,6 +1,7 @@
 package com.sentinelpay.payment.entity;
 
 import com.sentinelpay.payment.enums.PaymentStatus;
+import com.sentinelpay.payment.exception.InvalidStateTransitionException;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -51,6 +52,18 @@ public class Payment {
     @Column(name = "correlation_id", length = 36)
     private String correlationId;
 
+    @Column(name = "merchant_order_id", length = 64)
+    private String merchantOrderId;
+
+    @Column(name = "description", length = 255)
+    private String description;
+
+    @Column(name = "brand", length = 20)
+    private String brand;
+
+    @Column(name = "failure_reason", length = 255)
+    private String failureReason;
+
     @Version
     @Column(name = "version", nullable = false)
     private Integer version;
@@ -69,7 +82,8 @@ public class Payment {
     }
 
     public Payment(UUID userId, BigDecimal amount, String currency, PaymentStatus status,
-                   String cardToken, String maskedCard, String correlationId) {
+                   String cardToken, String maskedCard, String correlationId,
+                   String merchantOrderId, String description, String brand) {
         this.userId = userId;
         this.amount = amount;
         this.currency = currency;
@@ -77,6 +91,9 @@ public class Payment {
         this.cardToken = cardToken;
         this.maskedCard = maskedCard;
         this.correlationId = correlationId;
+        this.merchantOrderId = merchantOrderId;
+        this.description = description;
+        this.brand = brand;
     }
 
     @PrePersist
@@ -95,29 +112,47 @@ public class Payment {
     }
 
     public void authorize() {
-        if (this.status.canTransitionTo(PaymentStatus.AUTHORIZED)) {
-            this.status = PaymentStatus.AUTHORIZED;
-        }
+        transitionTo(PaymentStatus.AUTHORIZED);
     }
 
     public void capture() {
-        if (this.status.canTransitionTo(PaymentStatus.CAPTURED)) {
-            this.status = PaymentStatus.CAPTURED;
-        }
+        transitionTo(PaymentStatus.CAPTURED);
     }
 
-    public void decline() {
-        this.status = PaymentStatus.DECLINED;
+    /**
+     * Bank rejected the payment. DECLINED is final — callers must never retry it.
+     *
+     * @param reason human-readable decline reason (must not contain card data)
+     */
+    public void decline(String reason) {
+        transitionTo(PaymentStatus.DECLINED);
+        this.failureReason = reason;
     }
 
-    public void fail() {
-        this.status = PaymentStatus.FAILED;
+    /**
+     * Internal/infrastructure failure (timeout, circuit open, bank 5xx).
+     *
+     * @param reason human-readable failure reason (must not contain card data)
+     */
+    public void fail(String reason) {
+        transitionTo(PaymentStatus.FAILED);
+        this.failureReason = reason;
     }
 
     public void refund() {
-        if (this.status.canTransitionTo(PaymentStatus.REFUNDED)) {
-            this.status = PaymentStatus.REFUNDED;
+        transitionTo(PaymentStatus.REFUNDED);
+    }
+
+    /**
+     * Single choke point for every status change: enforces the {@link PaymentStatus} state machine
+     * so no method can move a payment into an illegal state.
+     */
+    private void transitionTo(PaymentStatus next) {
+        if (!this.status.canTransitionTo(next)) {
+            throw new InvalidStateTransitionException(
+                    "Invalid state transition from " + this.status + " to " + next);
         }
+        this.status = next;
     }
 
     public UUID getPaymentId() { return paymentId; }
@@ -128,6 +163,10 @@ public class Payment {
     public String getCardToken() { return cardToken; }
     public String getMaskedCard() { return maskedCard; }
     public String getCorrelationId() { return correlationId; }
+    public String getMerchantOrderId() { return merchantOrderId; }
+    public String getDescription() { return description; }
+    public String getBrand() { return brand; }
+    public String getFailureReason() { return failureReason; }
     public Integer getVersion() { return version; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

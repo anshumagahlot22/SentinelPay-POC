@@ -1,0 +1,100 @@
+package com.sentinelpay.payment.entity;
+
+import com.sentinelpay.payment.dto.PaymentResponse;
+import com.sentinelpay.payment.enums.PaymentStatus;
+import com.sentinelpay.payment.exception.InvalidStateTransitionException;
+import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class PaymentTest {
+
+    private static Payment newPayment() {
+        return new Payment(UUID.randomUUID(), new BigDecimal("249.99"), "USD", PaymentStatus.CREATED,
+                "tok_4f9a1c2e7b", "**** **** **** 4242", "corr-1",
+                "ORD-2026-000123", "checkout", "VISA");
+    }
+
+    @Test
+    void happyPath_createdToAuthorizedToCapturedToRefunded() {
+        Payment payment = newPayment();
+
+        payment.authorize();
+        payment.capture();
+        payment.refund();
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+        assertThat(payment.getFailureReason()).isNull();
+    }
+
+    @Test
+    void decline_fromAuthorized_setsStatusAndReason() {
+        Payment payment = newPayment();
+        payment.authorize();
+
+        payment.decline("Insufficient funds");
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.DECLINED);
+        assertThat(payment.getFailureReason()).isEqualTo("Insufficient funds");
+    }
+
+    @Test
+    void fail_fromCreated_setsStatusAndReason() {
+        Payment payment = newPayment();
+
+        payment.fail("Bank timeout");
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(payment.getFailureReason()).isEqualTo("Bank timeout");
+    }
+
+    @Test
+    void decline_fromRefunded_throwsAndKeepsState() {
+        Payment payment = newPayment();
+        payment.authorize();
+        payment.capture();
+        payment.refund();
+
+        assertThatThrownBy(() -> payment.decline("late decline"))
+                .isInstanceOf(InvalidStateTransitionException.class)
+                .hasMessageContaining("REFUNDED to DECLINED");
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+        assertThat(payment.getFailureReason()).isNull();
+    }
+
+    @Test
+    void fail_fromCaptured_throws() {
+        Payment payment = newPayment();
+        payment.authorize();
+        payment.capture();
+
+        assertThatThrownBy(() -> payment.fail("oops"))
+                .isInstanceOf(InvalidStateTransitionException.class);
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.CAPTURED);
+    }
+
+    @Test
+    void refund_beforeCapture_throws() {
+        Payment payment = newPayment();
+
+        assertThatThrownBy(payment::refund)
+                .isInstanceOf(InvalidStateTransitionException.class)
+                .hasMessageContaining("CREATED to REFUNDED");
+    }
+
+    @Test
+    void paymentResponse_exposesOnlyMaskedCard() {
+        Payment payment = newPayment();
+
+        PaymentResponse response = PaymentResponse.from(payment);
+
+        assertThat(response.maskedCard()).isEqualTo("**** **** **** 4242");
+        assertThat(response.merchantOrderId()).isEqualTo("ORD-2026-000123");
+        assertThat(response.status()).isEqualTo(PaymentStatus.CREATED);
+        assertThat(response.toString()).doesNotContain("tok_4f9a1c2e7b");
+    }
+}

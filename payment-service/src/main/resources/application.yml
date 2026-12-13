@@ -34,6 +34,10 @@ management:
     health:
       show-details: when_authorized
 
+# JWT Validation (shared HS256 secret with auth-service)
+jwt:
+  secret: ${JWT_SECRET:my-super-secret-jwt-key-that-should-be-at-least-256-bits-long-for-hs256}
+
 logging:
   level:
     com.sentinelpay.payment: INFO

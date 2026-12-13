@@ -20,15 +20,20 @@
 
 ### `com.sentinelpay.common.util`
 - **`TokenHashUtil`**: Cryptographic utility providing SHA-256 hashing for tokens and constant-time string comparison (`MessageDigest.isEqual`) to defend against timing attacks.
+- **`CardMaskingUtil`**: Card masking so a raw PAN is never stored, logged or returned:
+  - `maskFromLast4("4242")` → `**** **** **** 4242` (throws `IllegalArgumentException` unless exactly 4 digits)
+  - `maskPan("4111-1111-1111-1111")` → `**** **** **** 1111` (strips non-digits; returns `**** **** **** ****` for null or fewer than 4 digits)
+
+### Tests
+`ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest`. Run with `./mvnw test -pl common-lib`.
 
 ---
 
 ## 2. Planned Additions (Future Phases)
 
-- **`CardMaskingUtil`**: PAN sanitization utility (`**** **** **** 1234`) ensuring raw credit card numbers are never stored in databases or logged to MDC.
-- **`PaymentStatus`**: State machine enum for payment records (`CREATED`, `AUTHORIZED`, `CAPTURED`, `REFUNDED`, `DECLINED`, `FAILED`).
-- **Domain Events**: Base Kafka event contracts (`PaymentEvent`) for event-driven outbox publishing.
-- **Domain Exceptions**: Shared base exceptions (`IdempotencyConflictException`, `ResourceNotFoundException`).
+- **`PaymentEvent`**: Kafka event contract for the `payment-events` topic (`eventId`, `eventType`, `paymentId`, `userId`, `amount`, `currency`, `status`, `correlationId`, `occurredAt`). It belongs here because both `payment-service` (producer) and `ledger-service` (consumer) need it.
+- **`PaymentStatus`**: Currently lives in `payment-service` (`com.sentinelpay.payment.enums`). Move it here once `ledger-service` needs it for `PaymentEvent`.
+- **Shared exceptions**: Domain exceptions (`IdempotencyConflictException`, `PaymentNotFoundException`, ...) currently live in `payment-service`. Promote only the ones a second service needs.
 
 ---
 

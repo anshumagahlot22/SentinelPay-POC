@@ -1,0 +1,50 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: auth-service
+
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:sentinelpay_auth}
+    username: ${DB_USERNAME:sentinelpay}
+    password: ${DB_PASSWORD:sentinelpay}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+
+  jpa:
+    hibernate:
+      ddl-auto: validate   # Flyway owns schema — Hibernate only validates
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+    open-in-view: false     # Prevent lazy-loading leaks into controllers
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+# JWT Configuration
+jwt:
+  secret: ${JWT_SECRET:my-super-secret-jwt-key-that-should-be-at-least-256-bits-long-for-hs256}
+  access-token-expiration-ms: ${JWT_ACCESS_EXPIRATION:900000}      # 15 minutes
+  refresh-token-expiration-ms: ${JWT_REFRESH_EXPIRATION:604800000}  # 7 days
+
+# Actuator Configuration
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when_authorized
+
+# Auth Service Specific Settings
+auth:
+  seed:
+    enabled: ${AUTH_SEED_ENABLED:true}
+  token-cleanup:
+    cron: ${AUTH_TOKEN_CLEANUP_CRON:0 0 3 * * ?}  # Daily at 3:00 AM
+

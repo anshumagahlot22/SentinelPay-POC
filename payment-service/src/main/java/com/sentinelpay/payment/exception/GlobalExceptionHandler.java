@@ -5,15 +5,19 @@ import com.sentinelpay.payment.security.CorrelationIdFilter;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.stream.Collectors;
 
@@ -35,6 +39,50 @@ public class GlobalExceptionHandler {
             IdempotencyConflictException ex, HttpServletRequest request) {
         log.warn("Idempotency conflict on {}: {}", request.getRequestURI(), ex.getMessage());
         return buildError(HttpStatus.CONFLICT, "IDEMPOTENCY_KEY_CONFLICT", ex.getMessage(), request);
+    }
+
+    @ExceptionHandler(IdempotencyRequestInProgressException.class)
+    public ResponseEntity<ApiError> handleInProgress(
+            IdempotencyRequestInProgressException ex, HttpServletRequest request) {
+        log.info("Idempotent request still in progress on {}", request.getRequestURI());
+        ResponseEntity<ApiError> body = buildError(HttpStatus.CONFLICT, "IDEMPOTENCY_REQUEST_IN_PROGRESS",
+                ex.getMessage(), request);
+        return ResponseEntity.status(body.getStatusCode()).header(HttpHeaders.RETRY_AFTER, "1").body(body.getBody());
+    }
+
+    @ExceptionHandler(PaymentGatewayUnavailableException.class)
+    public ResponseEntity<ApiError> handleGatewayUnavailable(
+            PaymentGatewayUnavailableException ex, HttpServletRequest request) {
+        log.warn("Payment gateway unavailable for payment {}", ex.getPaymentId());
+        return buildError(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_GATEWAY_UNAVAILABLE", ex.getMessage(), request);
+    }
+
+    @ExceptionHandler(RefundAmountExceededException.class)
+    public ResponseEntity<ApiError> handleRefundExceeded(
+            RefundAmountExceededException ex, HttpServletRequest request) {
+        log.warn("Refund rejected on {}: {}", request.getRequestURI(), ex.getMessage());
+        return buildError(HttpStatus.UNPROCESSABLE_ENTITY, "REFUND_AMOUNT_EXCEEDED", ex.getMessage(), request);
+    }
+
+    @ExceptionHandler(ObjectOptimisticLockingFailureException.class)
+    public ResponseEntity<ApiError> handleOptimisticLock(
+            ObjectOptimisticLockingFailureException ex, HttpServletRequest request) {
+        log.warn("Concurrent update detected on {}", request.getRequestURI());
+        return buildError(HttpStatus.CONFLICT, "CONCURRENT_MODIFICATION",
+                "The payment was changed by another request; reload it and try again", request);
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<ApiError> handleNoResource(
+            NoResourceFoundException ex, HttpServletRequest request) {
+        return buildError(HttpStatus.NOT_FOUND, "NOT_FOUND", "No endpoint at this path", request);
+    }
+
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<ApiError> handleMethodNotAllowed(
+            HttpRequestMethodNotSupportedException ex, HttpServletRequest request) {
+        return buildError(HttpStatus.METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED",
+                "Method " + ex.getMethod() + " is not supported on this path", request);
     }
 
     @ExceptionHandler(PaymentNotFoundException.class)

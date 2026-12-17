@@ -1,8 +1,8 @@
 # SentinelPay — Payment Service (`payment-service`)
 
-The core of SentinelPay. It accepts payment requests, enforces idempotency so a customer is never charged twice, calls the (mock) bank through Resilience4j, and publishes payment events to Kafka through a transactional outbox.
+The core of SentinelPay. It accepts payment requests, enforces idempotency so a customer is never charged twice, calls the (mock) bank, records the result, and writes a payment event to a transactional outbox in the same database transaction.
 
-> **Status: 🟡 In progress (foundations only).** The database schema, entities, state machine, DTOs, error handling and JWT security are in place and tested. **There are no payment endpoints yet:** no controller, no payment business logic, no idempotency enforcement, no bank client, no outbox publisher. See [§7 Implementation Progress](#7-implementation-progress).
+> **Status: 🟡 Core flow done.** Endpoints, idempotency (including a 20-thread race test on real PostgreSQL), the HTTP bank client, partial refunds, outbox writes and idempotency-key cleanup are built and tested. **Still to come:** the outbox → Kafka publisher, Resilience4j around the bank call, a Dockerfile and JSON logs. See [§8 Implementation Progress](#8-implementation-progress).
 
 ---
 
@@ -14,11 +14,47 @@ The core of SentinelPay. It accepts payment requests, enforces idempotency so a 
 | Database | PostgreSQL `sentinelpay_payment` |
 | Schema management | Flyway (`ddl-auto: validate`; Hibernate only checks the schema) |
 | Auth | Stateless HS256 JWT issued by `auth-service`, validated locally (defense in depth) |
+| Bank | `mock-bank-service` at `BANK_BASE_URL` (default `http://localhost:8085`) |
 | Base package | `com.sentinelpay.payment` |
 
 ---
 
-## 2. Database Schema
+## 2. API
+
+All endpoints need `Authorization: Bearer <access token>` from `auth-service`.
+
+| Method & path | Role | Notes |
+|---|---|---|
+| `POST /api/v1/payments` | `USER` | Header `Idempotency-Key: <uuid>` required. **201** + `Location` on the first call, **200** with the same body on a replay |
+| `GET /api/v1/payments/{id}` | owner or `ADMIN` | Anyone else gets 403 |
+| `GET /api/v1/payments?page=0&size=20` | `USER` | Own payments (all payments for an admin), newest first. `size` is capped at 100 |
+| `POST /api/v1/payments/{id}/refunds` | `ADMIN` | Body `{"amount": 25.00, "reason": "damaged"}`. Partial refunds allowed |
+| `GET /actuator/health` | public | |
+
+```bash
+curl -X POST http://localhost:8082/api/v1/payments \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: 6f1c2e5a-3b7d-4c2e-9a10-0d9b3f6e8a21" \
+  -H "Content-Type: application/json" \
+  -d '{"merchantOrderId":"ORD-1001","amount":249.99,"currency":"USD",
+       "paymentMethod":{"type":"CARD","cardToken":"tok_4f9a1c2e7b","last4":"4242","brand":"VISA"},
+       "description":"Order #1001"}'
+```
+
+What the client sees:
+
+| Situation | Response |
+|---|---|
+| Bank approves | 201, `status: CAPTURED` |
+| Bank declines | 201, `status: DECLINED`, `failureReason`. A decline is a result, not an error, and is never retried |
+| Bank down / unreachable | 503 `PAYMENT_GATEWAY_UNAVAILABLE`. The payment is stored as FAILED, no money moved. Retry with a **new** key |
+| Same key, same body again | 200, the stored payment. The bank is not called again |
+| Same key, different body | 409 `IDEMPOTENCY_KEY_CONFLICT` |
+| Same key while the first call is still running | 409 `IDEMPOTENCY_REQUEST_IN_PROGRESS` with `Retry-After: 1` |
+
+---
+
+## 3. Database Schema
 
 | Migration | Table / change | Purpose |
 |---|---|---|
@@ -27,148 +63,172 @@ The core of SentinelPay. It accepts payment requests, enforces idempotency so a 
 | `V3__create_outbox_table.sql` | `outbox` | Transactional outbox: `event_type`, JSONB `payload`, `processed` flag, partial index on unprocessed rows |
 | `V4__add_payment_request_details.sql` | `payments` + 3 columns | `merchant_order_id` (indexed), `description`, `brand` |
 | `V5__add_payment_failure_reason.sql` | `payments` + 1 column | `failure_reason`, set only when a payment is DECLINED or FAILED |
-| `V6__idempotency_key_ttl_and_status.sql` | `idempotency_keys` | Adds `expires_at` (24h TTL, indexed); `status` limited to `PENDING / COMPLETED / FAILED` by a CHECK constraint; drops a redundant index |
+| `V6__idempotency_key_ttl_and_status.sql` | `idempotency_keys` | Adds `expires_at` (24h TTL, indexed); `status` limited to `PENDING / COMPLETED / FAILED` by a CHECK constraint |
+| `V7__partial_refunds.sql` | `payments` + `refunds` | `payments.refunded_amount` with `CHECK (0 ≤ refunded_amount ≤ amount)`; new `refunds` table, one row per refund (amount, reason, admin, correlation ID) |
 
 All timestamps are `TIMESTAMPTZ`. All primary keys are UUIDs, except `outbox.id` (`BIGSERIAL`, used for ordering).
 
 ---
 
-## 3. Payment State Machine
+## 4. Payment State Machine
 
 ```
-CREATED ──► AUTHORIZED ──► CAPTURED ──► REFUNDED
-  │  │           │
-  │  ▼           ▼
-  │ DECLINED   FAILED
+CREATED ──► AUTHORIZED ──► CAPTURED ──► PARTIALLY_REFUNDED ──► REFUNDED
+  │  │           │             │                ▲  (more partial refunds)
+  │  ▼           ▼             └────────────────┘
+  │ DECLINED   FAILED          CAPTURED ──► REFUNDED (full refund in one go)
   ▼
 FAILED
 ```
 
 | From | Allowed next states | Why |
 |---|---|---|
-| `CREATED` | `AUTHORIZED`, `DECLINED`, `FAILED` | The bank either approves, refuses (decline), or can't be reached (timeout, circuit open, 5xx) |
+| `CREATED` | `AUTHORIZED`, `DECLINED`, `FAILED` | The bank approves, refuses (decline), or can't be reached |
 | `AUTHORIZED` | `CAPTURED`, `FAILED` | Capture succeeds, or an infrastructure error happens before capture |
-| `CAPTURED` | `REFUNDED` | Admin refund |
+| `CAPTURED` | `PARTIALLY_REFUNDED`, `REFUNDED` | Admin refund of part or all of the amount |
+| `PARTIALLY_REFUNDED` | `PARTIALLY_REFUNDED`, `REFUNDED` | Further refunds until the whole amount is returned |
 | `DECLINED`, `FAILED`, `REFUNDED` | *none* | Terminal |
 
-- The rules live in `PaymentStatus.canTransitionTo(...)`. `PaymentStatusTest` checks all 36 (from, to) pairs.
+- The rules live in `PaymentStatus.canTransitionTo(...)`. `PaymentStatusTest` checks all 49 (from, to) pairs.
 - The mock bank approves and captures in one call, so on approval the service runs `authorize()` then `capture()`.
-- Every status change on the `Payment` entity goes through one private method, `transitionTo(...)`. An illegal move throws `InvalidStateTransitionException`, which the API returns as **409 `INVALID_STATE_TRANSITION`**.
-- `decline(reason)` and `fail(reason)` also store a `failureReason`.
-- **DECLINED is final and must never be retried.** FAILED means an internal problem, such as a timeout or an open circuit.
-- `Payment` has a `@Version` field, so concurrent updates (for example a refund racing a capture) cannot silently overwrite each other.
+- Every status change goes through one private method, `Payment.transitionTo(...)`. An illegal move throws `InvalidStateTransitionException` → **409 `INVALID_STATE_TRANSITION`**.
+- `Payment.refund(amount)` adds to `refundedAmount`. Going past the captured amount throws `RefundAmountExceededException` → **422 `REFUND_AMOUNT_EXCEEDED`**. The database CHECK is a second guard.
+- `Payment` has a `@Version` field, so two refunds racing each other cannot both succeed on stale data (the loser gets 409 `CONCURRENT_MODIFICATION`).
 
-### Idempotency key lifecycle (`IdempotencyStatus`)
-| Status | Meaning | A retry with the same key and payload gets |
+---
+
+## 5. Idempotency (how "exactly one charge" works)
+
+```
+request ──► look up key ──► found & not expired? ──► replay (200 / 409 conflict / 409 in progress / 503)
+                │
+                └── not found ──► TX 1 "claim": INSERT payment (CREATED) + INSERT key (PENDING)
+                                     │   primary key on idempotency_key: only one request can win
+                                     │   loser: DataIntegrityViolationException → reload key → replay
+                                     ▼
+                                 bank call (outside any transaction, carries paymentId)
+                                     ▼
+                                 TX 2 "record": payment → CAPTURED / DECLINED / FAILED,
+                                     key → COMPLETED, INSERT outbox event   (all or nothing)
+```
+
+- **Request fingerprint:** `RequestFingerprint.of(userId, request)` hashes a canonical string with SHA-256. Amounts are normalized (`50.0` and `50.00` match), and the userId is part of it, so one user's key never replays another user's payment.
+- **Insert, never merge:** `IdempotencyKey` and `Refund` implement `Persistable<UUID>`. Without that, Spring Data treats an entity with an assigned id as existing and calls `merge()`, which could silently overwrite the winner's key.
+- **Why the bank call is outside a transaction:** a database transaction should not stay open during a slow network call; that would hold a connection and row locks for seconds.
+- **TTL and crash recovery:** `IdempotencyKeyCleanupJob` runs every 10 minutes. It deletes keys older than 24h, and fixes keys stuck in `PENDING` for over 5 minutes (the service died mid-flight): the payment becomes FAILED with a `PAYMENT_FAILED` event, or, if the payment had already finished, the key is marked COMPLETED.
+
+| Key status | Meaning | A retry with the same key and body gets |
 |---|---|---|
 | `PENDING` | Key claimed; the bank call is in flight | 409 `IDEMPOTENCY_REQUEST_IN_PROGRESS` |
 | `COMPLETED` | Payment reached a final result | The stored payment (no new charge) |
-| `FAILED` | Processing crashed mid-flight (set by the cleanup job) | To be decided in step 2c |
-
-Keys expire **24 hours** after creation (`expires_at`). `IdempotencyKeyRepository.deleteExpired(now)` removes expired keys; the scheduled job that calls it isn't built yet.
+| `FAILED` | Bank unreachable, or processing crashed | 503 `PAYMENT_GATEWAY_UNAVAILABLE` again |
 
 ---
 
-## 4. Code Layout
+## 6. Code Layout
 
 ```
 com.sentinelpay.payment
-├── PaymentServiceApplication
-├── entity/       Payment, IdempotencyKey, Outbox
+├── PaymentServiceApplication       (@EnableScheduling)
+├── controller/   PaymentController
+├── service/      PaymentService, PaymentResult, RequestFingerprint, OutboxEventWriter
+├── bank/         BankClient, HttpBankClient, BankChargeRequest, BankChargeResult, BankUnavailableException
+├── scheduler/    IdempotencyKeyCleanupJob
+├── config/       BankClientConfig (RestClient + correlation ID header), ClockConfig
+├── entity/       Payment, Refund, IdempotencyKey, Outbox
 ├── enums/        PaymentStatus (state machine), IdempotencyStatus
-├── repository/   PaymentRepository, IdempotencyKeyRepository, OutboxRepository
-├── dto/          PaymentRequest (+ nested PaymentMethod), PaymentResponse, RefundResponse
-├── exception/    GlobalExceptionHandler + IdempotencyConflictException,
-│                 InvalidStateTransitionException, PaymentNotFoundException,
-│                 UnauthorizedPaymentAccessException
+├── repository/   PaymentRepository, RefundRepository, IdempotencyKeyRepository, OutboxRepository
+├── dto/          PaymentRequest, PaymentResponse, RefundRequest, RefundResponse, PageResponse
+├── exception/    GlobalExceptionHandler + domain exceptions
 └── security/     SecurityConfig, JwtAuthenticationFilter, JwtTokenValidator, CorrelationIdFilter
 ```
 
-### DTOs (match the assignment spec, section 3.7)
-- **`PaymentRequest`**: `merchantOrderId`, `amount` (BigDecimal, ≥ 0.01), `currency` (`USD|EUR|GBP|INR`), `paymentMethod` (`type=CARD`, `cardToken`, `last4` = 4 digits, `brand`), `description` (≤ 255 characters). Validated with Bean Validation.
-- **`PaymentResponse`**: `paymentId`, `merchantOrderId`, `status`, `amount`, `currency`, `maskedCard`, `failureReason`, `createdAt`, `updatedAt`. It **never** includes `cardToken`, `userId` or `version`. Build it with `PaymentResponse.from(payment)`.
-- **`RefundResponse`**: placeholder for the admin refund endpoint. `RefundRequest` does not exist yet.
+- **`PaymentResponse`** never includes `cardToken`, `userId` or `version`. `PaymentRequest.PaymentMethod.toString()` and `BankChargeRequest.toString()` hide the card token so it can't reach a log line.
+- **Outbox events** use the shared `PaymentEvent` record from `common-lib` (`eventId` for consumer dedupe, `paymentId` as the future Kafka key, `correlationId` for tracing).
+- **Bank contract:** `POST {BANK_BASE_URL}/api/v1/bank/charges` with `{paymentId, merchantOrderId, amount, currency, cardToken}` → `{paymentId, approved, authorizationCode, declineReason}`. 5xx and connection errors become `BankUnavailableException`. The `X-Correlation-Id` header is forwarded.
 
-### Error handling
-`GlobalExceptionHandler` turns every error into the shared `ApiError` body from `common-lib`, with the request's correlation ID filled in:
+### Error codes
+Every error uses the shared `ApiError` body from `common-lib`, with the request's correlation ID.
 
-| Exception | HTTP | `errorCode` |
+| HTTP | `errorCode` |
+|---|---|
+| 400 | `VALIDATION_FAILED`, `MISSING_REQUIRED_HEADER`, `MALFORMED_REQUEST`, `INVALID_PARAMETER` |
+| 401 | `AUTHENTICATION_REQUIRED` |
+| 403 | `ACCESS_DENIED` |
+| 404 | `PAYMENT_NOT_FOUND`, `NOT_FOUND` (unknown route) |
+| 405 | `METHOD_NOT_ALLOWED` |
+| 409 | `IDEMPOTENCY_KEY_CONFLICT`, `IDEMPOTENCY_REQUEST_IN_PROGRESS`, `INVALID_STATE_TRANSITION`, `CONCURRENT_MODIFICATION` |
+| 422 | `REFUND_AMOUNT_EXCEEDED` |
+| 503 | `PAYMENT_GATEWAY_UNAVAILABLE` |
+| 500 | `INTERNAL_ERROR` |
+
+---
+
+## 7. Configuration & Environment Variables
+
+| Variable / property | Default | Description |
 |---|---|---|
-| `IdempotencyConflictException` | 409 | `IDEMPOTENCY_KEY_CONFLICT` |
-| `InvalidStateTransitionException` | 409 | `INVALID_STATE_TRANSITION` |
-| `PaymentNotFoundException` | 404 | `PAYMENT_NOT_FOUND` |
-| `AccessDeniedException`, `UnauthorizedPaymentAccessException` | 403 | `ACCESS_DENIED` |
-| Bean Validation failure | 400 | `VALIDATION_FAILED` |
-| Missing header (e.g. `Idempotency-Key`) | 400 | `MISSING_REQUIRED_HEADER` |
-| Malformed JSON body | 400 | `MALFORMED_REQUEST` |
-| Anything else | 500 | `INTERNAL_ERROR` |
+| `DB_HOST` / `DB_PORT` / `DB_NAME` | `localhost` / `5432` / `sentinelpay_payment` | PostgreSQL location |
+| `DB_USERNAME` | `sentinelpay` | DB user |
+| `DB_PASSWORD` | **none, required** | DB password |
+| `JWT_SECRET` | **none, required** | Must equal `auth-service`'s secret (≥ 32 bytes) |
+| `BANK_BASE_URL` | `http://localhost:8085` | Mock bank |
+| `bank.connect-timeout` / `bank.read-timeout` | `2s` / `5s` | HTTP timeouts until Resilience4j's time limiter is added |
+| `payment.idempotency.ttl` | `24h` | How long a key replays |
+| `payment.idempotency.stale-after` | `5m` | When a PENDING key counts as stuck |
+| `payment.idempotency.cleanup-interval` | `10m` | Cleanup job schedule |
+| `payment.idempotency.cleanup-enabled` | `true` | Turned off in integration tests |
 
-Missing or invalid JWT → **401 `AUTHENTICATION_REQUIRED`** (from `SecurityConfig`).
-
----
-
-## 5. Security
-
-- `JwtTokenValidator` checks the HS256 signature and expiry, and requires `sub` and a UUID `userId` claim. It reads the `roles` claim. The secret must be at least 32 bytes.
-- `JwtAuthenticationFilter` sets the Spring Security principal to the **userId (UUID string)**, so ownership checks can compare it directly against `payment.userId`.
-- `SecurityConfig` is stateless, with CSRF disabled. `/actuator/health` and `/actuator/info` are public; everything else requires authentication. `@EnableMethodSecurity` is on, so endpoints can use `@PreAuthorize("hasRole('ADMIN')")`.
-- `CorrelationIdFilter` runs first. It reuses or generates `X-Correlation-Id`, puts it in the SLF4J MDC, and echoes it in the response header.
+See [`.env.example`](../.env.example) in the repository root.
 
 ---
 
-## 6. Configuration & Environment Variables
-
-| Variable | Property | Default | Description |
-|---|---|---|---|
-| `DB_HOST` / `DB_PORT` / `DB_NAME` | `spring.datasource.url` | `localhost` / `5432` / `sentinelpay_payment` | PostgreSQL location |
-| `DB_USERNAME` / `DB_PASSWORD` | `spring.datasource.*` | `sentinelpay` / `sentinelpay` | DB credentials |
-| `JWT_SECRET` | `jwt.secret` | *(development fallback string)* | Must equal `auth-service`'s secret, or every token will be rejected |
-
-> ⚠️ The `JWT_SECRET` fallback value is a hardcoded secret, which the assignment forbids. Remove the default before submission.
-
----
-
-## 7. Implementation Progress
+## 8. Implementation Progress
 
 | # | Scope | Status |
 |---|---|---|
-| 1 | Flyway V1–V6, entities, repositories, `PaymentStatus` state machine, idempotency key TTL | ✅ Done |
+| 1 | Flyway V1–V7, entities, repositories, state machine with partial refunds | ✅ Done |
 | 2 | DTOs, `GlobalExceptionHandler`, domain exceptions | ✅ Done |
 | 3 | JWT security (defense in depth) + correlation ID filter | ✅ Done |
-| 4 | `PaymentController` + `PaymentService` with idempotency (sequential, conflict, concurrent race) | 📋 Next |
-| 5 | Bank client + Resilience4j (circuit breaker, 3s time limiter, retry, bulkhead) | 📋 Planned |
-| 6 | Outbox poller → Kafka `payment-events` (partition key `paymentId`) | 📋 Planned |
-| 7 | Admin refund endpoint (`RefundRequest`, `@PreAuthorize`) | 📋 Planned |
-| 8 | Testcontainers integration tests, incl. the 20-thread same-key concurrency test | 📋 Planned |
-| 9 | Dockerfile, JSON structured logging | 📋 Planned |
+| 4 | `PaymentController` + `PaymentService` with idempotency (sequential, conflict, concurrent race) | ✅ Done |
+| 5 | HTTP bank client | ✅ Done |
+| 6 | Admin refunds (partial and full) | ✅ Done |
+| 7 | Idempotency key TTL cleanup and stuck-PENDING recovery | ✅ Done |
+| 8 | Testcontainers integration tests, incl. the 20-thread same-key race | ✅ Done |
+| 9 | Resilience4j (circuit breaker, 3s time limiter, retry, bulkhead) | 📋 Next |
+| 10 | Outbox poller → Kafka `payment-events` (partition key `paymentId`) | 📋 Planned |
+| 11 | Dockerfile, JSON structured logging | 📋 Planned |
 
-### Tests today
+### Tests
 | Test | Covers |
 |---|---|
-| `enums/PaymentStatusTest` | All 36 (from, to) transition pairs; DECLINED is terminal |
-| `entity/PaymentTest` | Legal and illegal state transitions, `failureReason`, `PaymentResponse` never leaking the card token |
-| `entity/IdempotencyKeyTest` | Starts PENDING, 24h expiry boundary, payload-hash matching, status changes |
-| `security/JwtTokenValidatorTest` | Valid, expired, tampered and malformed tokens; short-secret rejection |
-| `security/SecurityConfigTest` | `@WebMvcTest` 401/403 matrix, `ApiError` body, correlation ID header |
+| `enums/PaymentStatusTest` | All 49 (from, to) transition pairs; only captured money is refundable |
+| `entity/PaymentTest` | Transitions, partial and full refunds, over-refund rejected, no card-token leak |
+| `entity/IdempotencyKeyTest` | Starts PENDING, 24h expiry boundary, payload-hash matching |
+| `security/JwtTokenValidatorTest`, `security/SecurityConfigTest` | Token checks; 401/403 matrix |
+| `bank/HttpBankClientTest` | Request body, correlation header, approve/decline, 5xx and 4xx handling (`MockRestServiceServer`) |
+| `service/PaymentServiceTest` | Claim, replay, conflict, in-progress, decline, bank down, lost race, expired key, ownership, refunds |
+| `controller/PaymentControllerTest` | `@WebMvcTest` with real security: status codes, roles, validation, error codes |
+| `scheduler/IdempotencyKeyCleanupJobTest` | Stuck PENDING keys, already-finished payments, TTL delete |
+| `integration/PaymentIdempotencyIntegrationTest` | **Real PostgreSQL** (Testcontainers): happy path + outbox row, sequential replay, payload conflict, **20 concurrent requests with one key → one bank charge, one payment, one outbox row**, refund cap |
+
+Integration tests need Docker. `src/test/resources/docker-java.properties` pins `api.version=1.44`, because Docker Engine 29+ rejects the older API version Testcontainers asks for by default.
 
 ---
 
-## 8. How to Run Locally
+## 9. How to Run Locally
 
 ```bash
 # 1. Start Postgres
 docker-compose up -d postgres
 
 # 2. Build (installs common-lib) and run
+export JWT_SECRET=...   DB_PASSWORD=...     # see .env.example
 ./mvnw clean install
 ./mvnw -pl payment-service spring-boot:run
-# Windows:
-.\mvnw.cmd -pl payment-service spring-boot:run
 
-# 3. Run only this module's tests
+# 3. Run only this module's tests (Docker must be running for the integration test)
 ./mvnw test -pl payment-service -am
 ```
 
-At the moment only `GET http://localhost:8082/actuator/health` responds. Every other path returns 401 without a token.
-
-> ⚠️ With a valid token, an unknown path likely returns **500** instead of 404. Spring reports a missing route by throwing `NoResourceFoundException`, and the catch-all `@ExceptionHandler(Exception.class)` would catch it first. This hasn't been tested. Map `NoResourceFoundException` to 404 in `GlobalExceptionHandler`.
+Until `mock-bank-service` exists, `POST /api/v1/payments` returns 503 `PAYMENT_GATEWAY_UNAVAILABLE`, which is the designed behaviour when the bank can't be reached.

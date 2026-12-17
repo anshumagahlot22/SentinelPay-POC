@@ -49,9 +49,9 @@ The platform is designed as a multi-module Maven monorepo. Current implementatio
 
 | Module Name | Port | Responsibility | Storage | Status |
 |---|---|---|---|---|
-| [`common-lib`](./common-lib) | — | Shared DTOs (`ApiError`), enums (`Role`), utilities (`TokenHashUtil`, `CardMaskingUtil`) | None | ✅ **Foundation Implemented** |
+| [`common-lib`](./common-lib) | — | Shared DTOs (`ApiError`), the `PaymentEvent` Kafka contract, enums (`Role`), utilities (`TokenHashUtil`, `CardMaskingUtil`) | None | ✅ **Foundation Implemented** |
 | [`auth-service`](./auth-service) | `8081` | Issues JWT pairs, 4-table RBAC (`users`, `roles`, `user_roles`, `refresh_tokens`), refresh token rotation with reuse detection, scheduled token cleanup | PostgreSQL (`sentinelpay_auth`) | ✅ **Implemented (API & DB)**, tests & Dockerfile pending |
-| [`payment-service`](./payment-service) | `8082` | Payment processing, DB-enforced idempotency, Resilience4j bank call wrapper, transactional outbox publishing | PostgreSQL (`sentinelpay_payment`) | 🟡 **In Progress**: schema (Flyway V1–V6), state machine, DTOs, error handling and JWT security done; payment endpoints & business logic next |
+| [`payment-service`](./payment-service) | `8082` | Payment processing, DB-enforced idempotency, Resilience4j bank call wrapper, transactional outbox publishing | PostgreSQL (`sentinelpay_payment`) | 🟡 **Core flow done**: payment and refund endpoints, idempotency race-tested on PostgreSQL, bank client, partial refunds, outbox writes. Kafka publisher and Resilience4j next |
 | `ledger-service` | `8083` | Kafka consumer, deduplication via event UUID, append-only transaction ledger, read API | PostgreSQL (`sentinelpay_ledger`) | 📋 *Planned* |
 | `api-gateway` | `8080` | Spring Cloud Gateway edge router, Redis rate limiting, correlation ID injection, edge JWT verification | None | 📋 *Planned* |
 | `mock-bank-service` | `8085` | Simulates a banking gateway with configurable behaviors (Success, Decline, Latency/Delay, 5xx outages) | None | 📋 *Planned* |
@@ -149,7 +149,7 @@ Run the authentication service locally:
 ```bash
 ./mvnw -pl payment-service spring-boot:run
 ```
-At this stage only `GET http://localhost:8082/actuator/health` is useful, because the payment endpoints are not built yet. `JWT_SECRET` must have the same value for `auth-service` and `payment-service`. See [`payment-service/README.md`](./payment-service/README.md).
+`JWT_SECRET` and `DB_PASSWORD` have no defaults; copy the names from [`.env.example`](./.env.example). `JWT_SECRET` must have the same value for `auth-service` and `payment-service`. Until `mock-bank-service` exists, creating a payment returns `503 PAYMENT_GATEWAY_UNAVAILABLE` (the bank is unreachable). See [`payment-service/README.md`](./payment-service/README.md) for the API.
 
 > [!NOTE]
 > Once all microservices and their respective Dockerfiles are implemented, `docker-compose up --build` will orchestrate both infrastructure and application containers in a unified Docker network.
@@ -199,11 +199,11 @@ curl -X POST http://localhost:8081/api/v1/auth/refresh \
 
 | Module | Tests |
 |---|---|
-| `common-lib` | `ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest` |
-| `payment-service` | `PaymentStatusTest` (full transition matrix), `PaymentTest` (state machine, no card-token leak), `IdempotencyKeyTest` (TTL), `JwtTokenValidatorTest` (valid/expired/tampered tokens), `SecurityConfigTest` (401/403 matrix) |
+| `common-lib` | `ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest`, `PaymentEventTest` |
+| `payment-service` | Unit: state machine, entity, idempotency key, JWT, 401/403 matrix, bank client, `PaymentService`, controller, cleanup job. Integration (Testcontainers PostgreSQL): happy path, sequential replay, payload conflict, **20 concurrent requests with one Idempotency-Key → exactly one bank charge**, refund cap |
 | `auth-service` | *None yet* |
 
-Testcontainers integration tests and the idempotency concurrency test arrive with the payment business logic.
+The integration tests need Docker running.
 
 ### 6.3 Planned End-to-End Demo Scenarios (11 Scenarios)
 
@@ -227,4 +227,4 @@ Automated scripts under `demo/` and Architecture Decision Records under `docs/ad
 
 - **Mock Bank Configuration**: Changes to mock bank behaviors are configured via properties/environment variables and are meant for testing scenario environments.
 - **Stateless Verification**: JWT validation currently relies on shared symmetric keys (HS256) distributed via environment variables. In an enterprise production deployment, RS256/ES256 asymmetric keys with a JWKS endpoint would be used.
-- **Work in progress**: `application.yml` still has a development fallback for `JWT_SECRET` (to be removed). No payment endpoints, Kafka publishing, ledger, gateway or mock bank exist yet. See the "Known Gaps" section of [`CLAUDE.md`](./CLAUDE.md) for the full list.
+- **Work in progress**: Kafka publishing, Resilience4j, the ledger, the gateway and the mock bank are not built yet. See the "Known Gaps" section of [`CLAUDE.md`](./CLAUDE.md) for the full list.

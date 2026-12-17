@@ -1,6 +1,8 @@
 package com.sentinelpay.payment.dto;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
@@ -26,6 +28,7 @@ public record PaymentRequest(
 
         @NotNull(message = "amount is required")
         @DecimalMin(value = "0.01", message = "amount must be greater than zero")
+        @Digits(integer = 15, fraction = 4, message = "amount has too many digits")
         BigDecimal amount,
 
         @NotBlank(message = "currency is required")
@@ -33,6 +36,7 @@ public record PaymentRequest(
         String currency,
 
         @NotNull(message = "paymentMethod is required")
+        @Valid
         PaymentMethod paymentMethod,
 
         @Size(max = 255, message = "description must be at most 255 characters")
@@ -64,5 +68,11 @@ public record PaymentRequest(
             @Size(max = 20, message = "paymentMethod.brand must be at most 20 characters")
             String brand
     ) {
+
+        /** Card token is left out so a logged request can never leak it. */
+        @Override
+        public String toString() {
+            return "PaymentMethod[type=" + type + ", last4=" + last4 + ", brand=" + brand + "]";
+        }
     }
 }

@@ -6,11 +6,16 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
+import jakarta.persistence.PostLoad;
+import jakarta.persistence.PostPersist;
+import jakarta.persistence.Transient;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+
+import org.springframework.data.domain.Persistable;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -24,7 +29,16 @@ import java.util.UUID;
  */
 @Entity
 @Table(name = "idempotency_keys")
-public class IdempotencyKey {
+public class IdempotencyKey implements Persistable<UUID> {
+
+    /**
+     * The id is assigned in code, so Spring Data cannot tell a new row from an existing one and
+     * would call {@code merge} (SELECT, then INSERT or UPDATE). Forcing {@code persist} means a
+     * duplicate id always fails with a unique-constraint violation instead of silently
+     * overwriting the existing row.
+     */
+    @Transient
+    private boolean isNew = true;
 
     @Id
     @Column(name = "idempotency_key", columnDefinition = "UUID")
@@ -90,6 +104,22 @@ public class IdempotencyKey {
 
     public boolean isExpired(Instant now) {
         return !now.isBefore(expiresAt);
+    }
+
+    @Override
+    public UUID getId() {
+        return idempotencyKey;
+    }
+
+    @Override
+    public boolean isNew() {
+        return isNew;
+    }
+
+    @PostLoad
+    @PostPersist
+    void markNotNew() {
+        this.isNew = false;
     }
 
     public UUID getIdempotencyKey() { return idempotencyKey; }

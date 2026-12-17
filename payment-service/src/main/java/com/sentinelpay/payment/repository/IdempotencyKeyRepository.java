@@ -28,4 +28,9 @@ public interface IdempotencyKeyRepository extends JpaRepository<IdempotencyKey, 
     @Modifying
     @Query("DELETE FROM IdempotencyKey k WHERE k.expiresAt < :now")
     int deleteExpired(@Param("now") Instant now);
+
+    /** Removes one key only if it has expired; used before re-using an expired key. */
+    @Modifying
+    @Query("DELETE FROM IdempotencyKey k WHERE k.idempotencyKey = :key AND k.expiresAt <= :now")
+    int deleteIfExpired(@Param("key") UUID key, @Param("now") Instant now);
 }

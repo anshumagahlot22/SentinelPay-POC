@@ -8,7 +8,7 @@ spring:
   datasource:
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:sentinelpay_payment}
     username: ${DB_USERNAME:sentinelpay}
-    password: ${DB_PASSWORD:sentinelpay}
+    password: ${DB_PASSWORD}
     hikari:
       maximum-pool-size: 10
       minimum-idle: 2
@@ -36,7 +36,7 @@ management:
 
 # JWT Validation (shared HS256 secret with auth-service)
 jwt:
-  secret: ${JWT_SECRET:my-super-secret-jwt-key-that-should-be-at-least-256-bits-long-for-hs256}
+  secret: ${JWT_SECRET}
 
 logging:
   level:

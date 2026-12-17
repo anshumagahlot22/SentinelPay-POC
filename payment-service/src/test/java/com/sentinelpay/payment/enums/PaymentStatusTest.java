@@ -11,11 +11,12 @@ import static com.sentinelpay.payment.enums.PaymentStatus.CAPTURED;
 import static com.sentinelpay.payment.enums.PaymentStatus.CREATED;
 import static com.sentinelpay.payment.enums.PaymentStatus.DECLINED;
 import static com.sentinelpay.payment.enums.PaymentStatus.FAILED;
+import static com.sentinelpay.payment.enums.PaymentStatus.PARTIALLY_REFUNDED;
 import static com.sentinelpay.payment.enums.PaymentStatus.REFUNDED;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Exhaustive check of the state machine: every (from, to) pair of the 6x6 matrix is asserted,
+ * Exhaustive check of the state machine: every (from, to) pair of the 7x7 matrix is asserted,
  * so adding or removing a transition by accident fails this test.
  */
 class PaymentStatusTest {
@@ -23,7 +24,8 @@ class PaymentStatusTest {
     private static final Map<PaymentStatus, Set<PaymentStatus>> ALLOWED = Map.of(
             CREATED, EnumSet.of(AUTHORIZED, DECLINED, FAILED),
             AUTHORIZED, EnumSet.of(CAPTURED, FAILED),
-            CAPTURED, EnumSet.of(REFUNDED),
+            CAPTURED, EnumSet.of(PARTIALLY_REFUNDED, REFUNDED),
+            PARTIALLY_REFUNDED, EnumSet.of(PARTIALLY_REFUNDED, REFUNDED),
             DECLINED, EnumSet.noneOf(PaymentStatus.class),
             FAILED, EnumSet.noneOf(PaymentStatus.class),
             REFUNDED, EnumSet.noneOf(PaymentStatus.class)
@@ -46,5 +48,11 @@ class PaymentStatusTest {
         for (PaymentStatus to : PaymentStatus.values()) {
             assertThat(DECLINED.canTransitionTo(to)).as("DECLINED -> %s", to).isFalse();
         }
+    }
+
+    @Test
+    void onlyCapturedMoneyIsRefundable() {
+        assertThat(EnumSet.allOf(PaymentStatus.class).stream().filter(PaymentStatus::isRefundable))
+                .containsExactlyInAnyOrder(CAPTURED, PARTIALLY_REFUNDED);
     }
 }

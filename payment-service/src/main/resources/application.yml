@@ -38,6 +38,12 @@ management:
 jwt:
   secret: ${JWT_SECRET}
 
+payment:
+  idempotency:
+    ttl: 24h                 # keys are remembered for 24h, then deleted by the cleanup job
+    stale-after: 5m          # a key still PENDING after this means the request crashed mid-flight
+    cleanup-interval: 10m
+
 # Mock bank gateway (mock-bank-service)
 bank:
   base-url: ${BANK_BASE_URL:http://localhost:8085}

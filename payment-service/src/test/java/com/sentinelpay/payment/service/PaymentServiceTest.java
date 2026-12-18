@@ -110,7 +110,7 @@ class PaymentServiceTest {
 
     private IdempotencyKey storedKey(Payment payment, PaymentRequest request, IdempotencyStatus status) {
         IdempotencyKey key = new IdempotencyKey(KEY, payment.getPaymentId(),
-                RequestFingerprint.of(USER, request), Duration.ofHours(24));
+                RequestFingerprint.of(USER, request), Duration.ofHours(24), NOW);
         if (status == IdempotencyStatus.COMPLETED) {
             key.markCompleted();
         }
@@ -256,7 +256,7 @@ class PaymentServiceTest {
         PaymentRequest req = request("249.99");
         Payment old = storedPayment(USER, PaymentStatus.AUTHORIZED, PaymentStatus.CAPTURED);
         IdempotencyKey expired = new IdempotencyKey(KEY, old.getPaymentId(),
-                RequestFingerprint.of(USER, req), Duration.ofHours(-1));
+                RequestFingerprint.of(USER, req), Duration.ofHours(1), NOW.minus(Duration.ofHours(2)));
         when(keyRepository.findById(KEY)).thenReturn(Optional.of(expired)).thenReturn(Optional.empty());
         when(bank.charge(any())).thenReturn(BankChargeResult.approved("AUTH-2"));
 

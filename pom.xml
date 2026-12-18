@@ -30,6 +30,7 @@
         <module>common-lib</module>
         <module>auth-service</module>
         <module>payment-service</module>
+        <module>mock-bank-service</module>
     </modules>
 
     <dependencyManagement>

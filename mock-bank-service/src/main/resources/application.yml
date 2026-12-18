@@ -1,0 +1,17 @@
+server:
+  port: 8085
+
+spring:
+  application:
+    name: mock-bank-service
+
+# Starting behaviour; change at runtime with PUT /api/v1/bank/admin/behavior
+mock-bank:
+  mode: ${MOCK_BANK_MODE:SUCCESS}   # SUCCESS | DECLINE | SLOW | DOWN
+  delay: ${MOCK_BANK_DELAY:10s}     # used by SLOW mode
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

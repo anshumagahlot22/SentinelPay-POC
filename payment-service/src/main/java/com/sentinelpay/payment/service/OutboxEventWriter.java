@@ -17,7 +17,7 @@ import java.util.UUID;
 /**
  * Writes a {@link PaymentEvent} into the outbox table. Must run inside the same transaction that
  * changes the payment (enforced with {@code MANDATORY}): either the status change and its event
- * are both committed, or neither is. A separate publisher later moves outbox rows to Kafka.
+ * are both committed, or neither is. {@code OutboxPublisher} later moves outbox rows to Kafka.
  */
 @Component
 public class OutboxEventWriter {
@@ -44,7 +44,8 @@ public class OutboxEventWriter {
                 correlationId,
                 Instant.now());
         try {
-            outboxRepository.save(new Outbox(eventType, objectMapper.writeValueAsString(event)));
+            outboxRepository.save(new Outbox(eventType, payment.getPaymentId(),
+                    objectMapper.writeValueAsString(event)));
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("Could not serialize " + eventType + " event", e);
         }

@@ -33,6 +33,16 @@ public class Outbox {
     @Column(name = "processed", nullable = false)
     private boolean processed;
 
+    /** The paymentId: Kafka message key, so one payment's events stay in order on one partition. */
+    @Column(name = "aggregate_id", nullable = false, columnDefinition = "UUID")
+    private UUID aggregateId;
+
+    @Column(name = "published_at")
+    private Instant publishedAt;
+
+    @Column(name = "publish_attempts", nullable = false)
+    private int publishAttempts;
+
     private Instant createdAt;
 
     @Column(name = "created_by", columnDefinition = "UUID")
@@ -42,21 +52,32 @@ public class Outbox {
         // JPA requires no-arg constructor
     }
 
-    public Outbox(String eventType, String payload) {
+    public Outbox(String eventType, UUID aggregateId, String payload) {
         this.eventType = eventType;
+        this.aggregateId = aggregateId;
         this.payload = payload;
         this.processed = false;
         this.createdAt = Instant.now();
     }
 
-    public void markProcessed() {
+    /** Kafka acknowledged the event; the publisher will not send this row again. */
+    public void markPublished(Instant at) {
         this.processed = true;
+        this.publishedAt = at;
+    }
+
+    /** A send failed; the row stays unprocessed and is retried on the next poll. */
+    public void recordFailedAttempt() {
+        this.publishAttempts++;
     }
 
     public Long getId() { return id; }
     public String getEventType() { return eventType; }
     public String getPayload() { return payload; }
     public boolean isProcessed() { return processed; }
+    public UUID getAggregateId() { return aggregateId; }
+    public Instant getPublishedAt() { return publishedAt; }
+    public int getPublishAttempts() { return publishAttempts; }
     public Instant getCreatedAt() { return createdAt; }
     public UUID getCreatedBy() { return createdBy; }
 

@@ -51,7 +51,10 @@ import static org.mockito.Mockito.when;
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "jwt.secret=" + PaymentIdempotencyIntegrationTest.SECRET,
-        "payment.idempotency.cleanup-enabled=false"
+        "payment.idempotency.cleanup-enabled=false",
+        // Kafka is not part of this test: the outbox rows are asserted in the database.
+        "payment.outbox.publisher.enabled=false",
+        "spring.kafka.admin.auto-create=false"
 })
 class PaymentIdempotencyIntegrationTest {
 

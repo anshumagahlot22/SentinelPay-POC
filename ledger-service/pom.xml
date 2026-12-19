@@ -16,6 +16,11 @@
     <description>Consumes payment events from Kafka into an append-only ledger and serves a read API</description>
 
     <dependencies>
+        <!-- Structured JSON logs (active with the json-logs profile) -->
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.sentinelpay</groupId>
             <artifactId>common-lib</artifactId>

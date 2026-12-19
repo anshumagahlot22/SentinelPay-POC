@@ -93,6 +93,9 @@ resilience4j:
           - java.lang.IllegalStateException    # our own bad request (4xx), not a bank outage
           - io.github.resilience4j.bulkhead.BulkheadFullException   # we turned it away, the bank never saw it
         register-health-indicator: true
+        # An open circuit means the bank is down, not this service: report it in /actuator/health
+        # but stay UP, or an orchestrator would restart healthy payment-service containers.
+        allow-health-indicator-to-fail: false
   retry:
     instances:
       bank:

@@ -197,6 +197,11 @@ class BankResilienceIntegrationTest {
         assertThat(actuator.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(actuator.getBody()).contains("\"bank\"").contains("OPEN");
 
+        // The bank being down must not make payment-service itself report DOWN.
+        ResponseEntity<String> health = http.getForEntity("/actuator/health", String.class);
+        assertThat(health.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(health.getBody()).contains("CIRCUIT_OPEN");
+
         // While open: fast 503, the bank is not called, the payment is recorded as FAILED.
         int hits = bankHits.get();
         long start = System.nanoTime();

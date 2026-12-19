@@ -38,6 +38,16 @@ spring:
                 redis-rate-limiter.burstCapacity: 20
                 redis-rate-limiter.requestedTokens: 1
 
+        # Payment-service circuit breaker state for admins (demo scenario 7). The service's
+        # actuator is not reachable from outside the Docker network, so the gateway maps
+        # /api/v1/admin/payment/** to its /actuator/** (circuitbreakers endpoints only).
+        - id: payment-circuit-breakers
+          uri: ${PAYMENT_SERVICE_URL:http://localhost:8082}
+          predicates:
+            - Path=/api/v1/admin/payment/circuitbreakers,/api/v1/admin/payment/circuitbreakers/**,/api/v1/admin/payment/circuitbreakerevents,/api/v1/admin/payment/circuitbreakerevents/**
+          filters:
+            - RewritePath=/api/v1/admin/payment/(?<segment>.*), /actuator/$\{segment}
+
         - id: ledger-service
           uri: ${LEDGER_SERVICE_URL:http://localhost:8083}
           predicates:

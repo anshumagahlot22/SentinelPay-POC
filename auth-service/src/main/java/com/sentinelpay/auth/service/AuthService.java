@@ -164,10 +164,12 @@ public class AuthService {
         RefreshTokenEntity refreshTokenEntity = new RefreshTokenEntity(user, refreshTokenHash, expiresAt);
         refreshTokenRepository.save(refreshTokenEntity);
 
+        // expiresIn describes the access token (what the client sends on every call), not the
+        // refresh token: a client uses it to know when to refresh.
         return TokenResponse.bearer(
                 accessToken,
                 rawRefreshToken,
-                jwtTokenProvider.getRefreshTokenExpirationMs()
+                jwtTokenProvider.getAccessTokenExpirationMs()
         );
     }
 }

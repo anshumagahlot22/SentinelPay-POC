@@ -68,6 +68,15 @@ public class JwtTokenProvider {
     }
 
     /**
+     * Returns how long an access token remains valid in milliseconds.
+     *
+     * @return expiration duration in milliseconds
+     */
+    public long getAccessTokenExpirationMs() {
+        return accessTokenExpirationMs;
+    }
+
+    /**
      * Returns how long a refresh token remains valid in milliseconds.
      *
      * @return expiration duration in milliseconds

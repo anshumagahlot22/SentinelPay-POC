@@ -46,6 +46,9 @@ public class SecurityConfig {
                         .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/actuator/health", "/actuator/info").permitAll()
+                        // Circuit breaker state and events: admins only (reached via the gateway).
+                        .requestMatchers("/actuator/circuitbreakers/**", "/actuator/circuitbreakerevents/**")
+                                .hasRole("ADMIN")
                         .requestMatchers("/api/v1/payments/**").authenticated()
                         .anyRequest().authenticated()
                 )

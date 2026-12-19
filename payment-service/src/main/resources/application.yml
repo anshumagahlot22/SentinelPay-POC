@@ -25,14 +25,31 @@ spring:
     enabled: true
     locations: classpath:db/migration
 
+  # Producer for the outbox publisher. acks=all + idempotence: an acknowledged event is on
+  # every in-sync replica, and producer retries never write it twice into the partition.
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000
+
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,circuitbreakers,circuitbreakerevents
   endpoint:
     health:
-      show-details: when_authorized
+      show-details: always
+  health:
+    circuitbreakers:
+      enabled: true
 
 # JWT Validation (shared HS256 secret with auth-service)
 jwt:
@@ -42,13 +59,64 @@ payment:
   idempotency:
     ttl: 24h                 # keys are remembered for 24h, then deleted by the cleanup job
     stale-after: 5m          # a key still PENDING after this means the request crashed mid-flight
-    cleanup-interval: 10m
+    cleanup-interval: PT10M    # ISO-8601: @Scheduled on Spring 6.1 does not read "10m"
+  outbox:
+    publisher:
+      enabled: ${OUTBOX_PUBLISHER_ENABLED:true}
+    poll-interval-ms: 500     # how often unpublished outbox rows are sent to Kafka
+    initial-delay-ms: 2000
+    batch-size: 50
+    send-timeout: 10s
+    partitions: 3
 
 # Mock bank gateway (mock-bank-service)
 bank:
   base-url: ${BANK_BASE_URL:http://localhost:8085}
   connect-timeout: 2s
-  read-timeout: 5s
+  read-timeout: 4s           # socket limit; the 3s time limiter below gives up first
+
+# Resilience4j around the bank call (see ResilientBankClient and docs/adr/0002)
+resilience4j:
+  circuitbreaker:
+    instances:
+      bank:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10                # judge the last 10 calls
+        minimum-number-of-calls: 5             # never open on fewer than 5 calls
+        failure-rate-threshold: 50             # open when half of them failed
+        wait-duration-in-open-state: 10s       # fail fast for 10s, then try again
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+        record-exceptions:
+          - com.sentinelpay.payment.bank.BankUnavailableException
+        ignore-exceptions:
+          - java.lang.IllegalStateException    # our own bad request (4xx), not a bank outage
+          - io.github.resilience4j.bulkhead.BulkheadFullException   # we turned it away, the bank never saw it
+        register-health-indicator: true
+        # An open circuit means the bank is down, not this service: report it in /actuator/health
+        # but stay UP, or an orchestrator would restart healthy payment-service containers.
+        allow-health-indicator-to-fail: false
+  retry:
+    instances:
+      bank:
+        max-attempts: 3                        # 1 call + 2 retries
+        wait-duration: 200ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2      # 200ms, then 400ms
+        retry-exceptions:
+          - com.sentinelpay.payment.bank.BankUnavailableException
+        ignore-exceptions:
+          - com.sentinelpay.payment.bank.BankTimeoutException
+  bulkhead:
+    instances:
+      bank:
+        max-concurrent-calls: 10
+        max-wait-duration: 100ms
+  timelimiter:
+    instances:
+      bank:
+        timeout-duration: 3s
+        cancel-running-future: true
 
 logging:
   level:

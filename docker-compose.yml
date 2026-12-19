@@ -1,18 +1,31 @@
-version: '3.8'
+# SentinelPay full stack: one command brings everything up.
+#
+#   cp .env.example .env      # then set JWT_SECRET and DB_PASSWORD
+#   docker compose up --build
+#
+# Only the API gateway is published (localhost:8080). auth, payment and ledger services,
+# PostgreSQL, Kafka and Redis are reachable only inside the sentinelpay-net network, so
+# nothing gets to a downstream service without passing the gateway's JWT check.
+# The mock bank's port is bound to 127.0.0.1 only, so the demo scripts can switch its mode.
+#
+# To run the services from an IDE instead, start only the infrastructure with its ports
+# published:  docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis kafka
+
+x-java-healthcheck: &java-healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 20
+  start_period: 30s
 
 services:
-  # ============================================================================
-  # PostgreSQL: Multi-database instance for auth, payment, and ledger services
-  # ============================================================================
+  # ---------------------------------------------------------------------------- infrastructure
   postgres:
     image: postgres:16-alpine
     container_name: sentinelpay-postgres
     restart: unless-stopped
-    ports:
-      - "5432:5432"
     environment:
       POSTGRES_USER: ${DB_USERNAME:-sentinelpay}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-sentinelpay}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env (see .env.example)}
       POSTGRES_DB: sentinelpay_auth
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -21,62 +34,167 @@ services:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-sentinelpay} -d sentinelpay_auth"]
       interval: 5s
       timeout: 5s
-      retries: 5
-    networks:
-      - sentinelpay-net
+      retries: 10
+    networks: [sentinelpay-net]
 
-  # ============================================================================
-  # Redis: Distributed cache & rate limiter for api-gateway
-  # ============================================================================
   redis:
     image: redis:7-alpine
     container_name: sentinelpay-redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
-      retries: 5
-    networks:
-      - sentinelpay-net
+      retries: 10
+    networks: [sentinelpay-net]
 
-  # ============================================================================
-  # Apache Kafka & Zookeeper: Event bus for payment events
-  # ============================================================================
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
     container_name: sentinelpay-zookeeper
     restart: unless-stopped
-    ports:
-      - "2181:2181"
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
-    networks:
-      - sentinelpay-net
+    networks: [sentinelpay-net]
 
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: sentinelpay-kafka
     restart: unless-stopped
-    ports:
-      - "9092:9092"
-    depends_on:
-      - zookeeper
+    depends_on: [zookeeper]
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Containers use kafka:29092; localhost:9092 is for services run from an IDE (dev override).
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_INTERNAL://0.0.0.0:29092
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-    networks:
-      - sentinelpay-net
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Topics are declared by the services (payment-events: 3 partitions, plus its .DLT).
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+    networks: [sentinelpay-net]
+
+  # ---------------------------------------------------------------------------- services
+  mock-bank-service:
+    build:
+      context: .
+      args: { MODULE: mock-bank-service, PORT: 8085 }
+    image: sentinelpay/mock-bank-service
+    container_name: sentinelpay-mock-bank
+    restart: unless-stopped
+    environment:
+      SPRING_PROFILES_ACTIVE: json-logs
+      MOCK_BANK_MODE: ${MOCK_BANK_MODE:-SUCCESS}
+      MOCK_BANK_DELAY: ${MOCK_BANK_DELAY:-10s}
+    ports:
+      - "127.0.0.1:8085:8085"   # test harness only: demo scripts change the bank's mode here
+    healthcheck:
+      <<: *java-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8085/actuator/health || exit 1"]
+    networks: [sentinelpay-net]
+
+  auth-service:
+    build:
+      context: .
+      args: { MODULE: auth-service, PORT: 8081 }
+    image: sentinelpay/auth-service
+    container_name: sentinelpay-auth
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      SPRING_PROFILES_ACTIVE: json-logs
+      DB_HOST: postgres
+      DB_USERNAME: ${DB_USERNAME:-sentinelpay}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env (at least 32 bytes)}
+    healthcheck:
+      <<: *java-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8081/actuator/health || exit 1"]
+    networks: [sentinelpay-net]
+
+  payment-service:
+    build:
+      context: .
+      args: { MODULE: payment-service, PORT: 8082 }
+    image: sentinelpay/payment-service
+    container_name: sentinelpay-payment
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+      mock-bank-service: { condition: service_started }
+    environment:
+      SPRING_PROFILES_ACTIVE: json-logs
+      DB_HOST: postgres
+      DB_USERNAME: ${DB_USERNAME:-sentinelpay}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      BANK_BASE_URL: http://mock-bank-service:8085
+    healthcheck:
+      <<: *java-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8082/actuator/health || exit 1"]
+    networks: [sentinelpay-net]
+
+  ledger-service:
+    build:
+      context: .
+      args: { MODULE: ledger-service, PORT: 8083 }
+    image: sentinelpay/ledger-service
+    container_name: sentinelpay-ledger
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+    environment:
+      SPRING_PROFILES_ACTIVE: json-logs
+      DB_HOST: postgres
+      DB_USERNAME: ${DB_USERNAME:-sentinelpay}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    healthcheck:
+      <<: *java-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8083/actuator/health || exit 1"]
+    networks: [sentinelpay-net]
+
+  api-gateway:
+    build:
+      context: .
+      args: { MODULE: api-gateway, PORT: 8080 }
+    image: sentinelpay/api-gateway
+    container_name: sentinelpay-gateway
+    restart: unless-stopped
+    depends_on:
+      redis: { condition: service_healthy }
+      auth-service: { condition: service_healthy }
+      payment-service: { condition: service_healthy }
+      ledger-service: { condition: service_healthy }
+    environment:
+      SPRING_PROFILES_ACTIVE: json-logs
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      REDIS_HOST: redis
+      AUTH_SERVICE_URL: http://auth-service:8081
+      PAYMENT_SERVICE_URL: http://payment-service:8082
+      LEDGER_SERVICE_URL: http://ledger-service:8083
+    ports:
+      - "8080:8080"             # the only way in
+    healthcheck:
+      <<: *java-healthcheck
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8080/actuator/health || exit 1"]
+    networks: [sentinelpay-net]
 
 networks:
   sentinelpay-net:

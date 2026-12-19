@@ -58,6 +58,7 @@ public class SecurityConfig {
                         .pathMatchers(HttpMethod.POST,
                                 "/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/refresh").permitAll()
                         .pathMatchers("/api/v1/ledger/**").hasRole("ADMIN")
+                        .pathMatchers("/api/v1/admin/**").hasRole("ADMIN")
                         .pathMatchers(HttpMethod.POST, "/api/v1/payments/*/refunds").hasRole("ADMIN")
                         .pathMatchers("/api/v1/payments", "/api/v1/payments/**").hasAnyRole("USER", "ADMIN")
                         .anyExchange().authenticated())

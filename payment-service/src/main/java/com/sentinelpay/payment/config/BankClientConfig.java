@@ -1,5 +1,12 @@
 package com.sentinelpay.payment.config;
 
+import com.sentinelpay.payment.bank.BankClient;
+import com.sentinelpay.payment.bank.HttpBankClient;
+import com.sentinelpay.payment.bank.ResilientBankClient;
+import io.github.resilience4j.bulkhead.BulkheadRegistry;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.retry.RetryRegistry;
+import io.github.resilience4j.timelimiter.TimeLimiterRegistry;
 import com.sentinelpay.payment.security.CorrelationIdFilter;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
@@ -10,6 +17,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.web.client.RestClient;
 
 import java.time.Duration;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * HTTP client for the bank. Connect/read timeouts stop a hung socket from holding a thread
@@ -38,5 +47,30 @@ public class BankClientConfig {
                     return execution.execute(request, body);
                 })
                 .build();
+    }
+
+    /** Runs bank calls so the time limiter can stop waiting on them. Virtual threads are cheap. */
+    @Bean(destroyMethod = "close")
+    public ExecutorService bankCallExecutor() {
+        return Executors.newVirtualThreadPerTaskExecutor();
+    }
+
+    /**
+     * The only {@link BankClient} bean: the HTTP client wrapped with retry, circuit breaker,
+     * bulkhead and time limiter. Their settings are the "bank" instances in application.yml.
+     */
+    @Bean
+    public BankClient bankClient(RestClient bankRestClient,
+                                 CircuitBreakerRegistry circuitBreakers,
+                                 RetryRegistry retries,
+                                 BulkheadRegistry bulkheads,
+                                 TimeLimiterRegistry timeLimiters,
+                                 ExecutorService bankCallExecutor) {
+        return new ResilientBankClient(new HttpBankClient(bankRestClient),
+                circuitBreakers.circuitBreaker(ResilientBankClient.NAME),
+                retries.retry(ResilientBankClient.NAME),
+                bulkheads.bulkhead(ResilientBankClient.NAME),
+                timeLimiters.timeLimiter(ResilientBankClient.NAME),
+                bankCallExecutor);
     }
 }

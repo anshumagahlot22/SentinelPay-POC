@@ -214,6 +214,21 @@ class GatewayIntegrationTest {
         assertThat(seenHeaders).containsKey(path);
     }
 
+    @Test
+    void adminCircuitBreakerRoute_isRewrittenToPaymentActuator_andAdminOnly() {
+        client.get().uri("/api/v1/admin/payment/circuitbreakers")
+                .headers(h -> h.setBearerAuth(token("USER")))
+                .exchange()
+                .expectStatus().isForbidden();
+
+        client.get().uri("/api/v1/admin/payment/circuitbreakers")
+                .headers(h -> h.setBearerAuth(token("ADMIN")))
+                .exchange()
+                .expectStatus().isOk();
+
+        assertThat(seenHeaders).containsKey("/actuator/circuitbreakers");
+    }
+
     // ---- Routing and headers ---------------------------------------------------------------------
 
     @Test

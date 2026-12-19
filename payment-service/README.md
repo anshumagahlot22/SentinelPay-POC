@@ -2,7 +2,7 @@
 
 The core of SentinelPay. It accepts payment requests, enforces idempotency so a customer is never charged twice, calls the (mock) bank, records the result, and writes a payment event to a transactional outbox in the same database transaction.
 
-> **Status: 🟡 Core flow done.** Endpoints, idempotency (including a 20-thread race test on real PostgreSQL), the HTTP bank client, partial refunds, outbox writes and idempotency-key cleanup are built and tested. **Still to come:** the outbox → Kafka publisher, Resilience4j around the bank call, a Dockerfile and JSON logs. See [§8 Implementation Progress](#8-implementation-progress).
+> **Status: ✅ Implemented.** Endpoints, idempotency (including a 20-thread race test on real PostgreSQL), the bank client wrapped with Resilience4j, partial refunds, the transactional outbox with its Kafka relay, idempotency-key cleanup and JSON logs are built and tested. See [§8 Implementation Progress](#8-implementation-progress).
 
 ---
 
@@ -65,6 +65,7 @@ What the client sees:
 | `V5__add_payment_failure_reason.sql` | `payments` + 1 column | `failure_reason`, set only when a payment is DECLINED or FAILED |
 | `V6__idempotency_key_ttl_and_status.sql` | `idempotency_keys` | Adds `expires_at` (24h TTL, indexed); `status` limited to `PENDING / COMPLETED / FAILED` by a CHECK constraint |
 | `V7__partial_refunds.sql` | `payments` + `refunds` | `payments.refunded_amount` with `CHECK (0 ≤ refunded_amount ≤ amount)`; new `refunds` table, one row per refund (amount, reason, admin, correlation ID) |
+| `V8__outbox_publishing.sql` | `outbox` + 3 columns | `aggregate_id` (the paymentId, Kafka message key), `published_at`, `publish_attempts`; index on unprocessed rows by id |
 
 All timestamps are `TIMESTAMPTZ`. All primary keys are UUIDs, except `outbox.id` (`BIGSERIAL`, used for ordering).
 
@@ -132,9 +133,11 @@ com.sentinelpay.payment
 ├── PaymentServiceApplication       (@EnableScheduling)
 ├── controller/   PaymentController
 ├── service/      PaymentService, PaymentResult, RequestFingerprint, OutboxEventWriter
-├── bank/         BankClient, HttpBankClient, BankChargeRequest, BankChargeResult, BankUnavailableException
+├── bank/         BankClient, HttpBankClient, ResilientBankClient, BankChargeRequest, BankChargeResult,
+│                 BankUnavailableException, BankTimeoutException
+├── outbox/       OutboxPublisher (outbox table → Kafka payment-events)
 ├── scheduler/    IdempotencyKeyCleanupJob
-├── config/       BankClientConfig (RestClient + correlation ID header), ClockConfig
+├── config/       BankClientConfig (RestClient + Resilience4j wiring), KafkaTopicConfig, ClockConfig
 ├── entity/       Payment, Refund, IdempotencyKey, Outbox
 ├── enums/        PaymentStatus (state machine), IdempotencyStatus
 ├── repository/   PaymentRepository, RefundRepository, IdempotencyKeyRepository, OutboxRepository
@@ -144,7 +147,8 @@ com.sentinelpay.payment
 ```
 
 - **`PaymentResponse`** never includes `cardToken`, `userId` or `version`. `PaymentRequest.PaymentMethod.toString()` and `BankChargeRequest.toString()` hide the card token so it can't reach a log line.
-- **Outbox events** use the shared `PaymentEvent` record from `common-lib` (`eventId` for consumer dedupe, `paymentId` as the future Kafka key, `correlationId` for tracing).
+- **Outbox events** use the shared `PaymentEvent` record from `common-lib` (`eventId` for consumer dedupe, `paymentId` as the Kafka key, `correlationId` for tracing). `OutboxPublisher` polls every 500ms, locks rows with `FOR UPDATE SKIP LOCKED`, sends them in id order with `acks=all`, and marks each published after the ack; a failed send stops the batch so per-payment order holds ([ADR 0004](../docs/adr/0004-transactional-outbox.md)).
+- **Resilience:** the only `BankClient` bean is `ResilientBankClient`: Retry (3 attempts, 5xx/connection errors only) → CircuitBreaker (50% of last 10, min 5, open 10s) → Bulkhead (10 concurrent) → TimeLimiter (3s). Declines and timeouts are never retried; an open circuit gives a fast 503 and a FAILED payment ([ADR 0002](../docs/adr/0002-circuit-breaker-and-behaviour-when-open.md)). Circuit state: `/actuator/circuitbreakers` (ADMIN) and `/actuator/health`.
 - **Bank contract:** `POST {BANK_BASE_URL}/api/v1/bank/charges` with `{paymentId, merchantOrderId, amount, currency, cardToken}` → `{paymentId, approved, authorizationCode, declineReason}`. 5xx and connection errors become `BankUnavailableException`. The `X-Correlation-Id` header is forwarded.
 
 ### Error codes
@@ -173,10 +177,14 @@ Every error uses the shared `ApiError` body from `common-lib`, with the request'
 | `DB_PASSWORD` | **none, required** | DB password |
 | `JWT_SECRET` | **none, required** | Must equal `auth-service`'s secret (≥ 32 bytes) |
 | `BANK_BASE_URL` | `http://localhost:8085` | Mock bank |
-| `bank.connect-timeout` / `bank.read-timeout` | `2s` / `5s` | HTTP timeouts until Resilience4j's time limiter is added |
+| `bank.connect-timeout` / `bank.read-timeout` | `2s` / `4s` | Socket limits; the 3s time limiter gives up first |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka for the outbox relay |
+| `OUTBOX_PUBLISHER_ENABLED` | `true` | Turn the relay off (some tests do) |
+| `payment.outbox.poll-interval-ms` / `batch-size` | `500` / `50` | Relay pace |
+| `resilience4j.*.instances.bank.*` | see `application.yml` | Circuit breaker, retry, bulkhead, time limiter |
 | `payment.idempotency.ttl` | `24h` | How long a key replays |
 | `payment.idempotency.stale-after` | `5m` | When a PENDING key counts as stuck |
-| `payment.idempotency.cleanup-interval` | `10m` | Cleanup job schedule |
+| `payment.idempotency.cleanup-interval` | `PT10M` | Cleanup job schedule (ISO-8601: `@Scheduled` on Spring 6.1 does not read `10m`) |
 | `payment.idempotency.cleanup-enabled` | `true` | Turned off in integration tests |
 
 See [`.env.example`](../.env.example) in the repository root.
@@ -187,7 +195,7 @@ See [`.env.example`](../.env.example) in the repository root.
 
 | # | Scope | Status |
 |---|---|---|
-| 1 | Flyway V1–V7, entities, repositories, state machine with partial refunds | ✅ Done |
+| 1 | Flyway V1–V8, entities, repositories, state machine with partial refunds | ✅ Done |
 | 2 | DTOs, `GlobalExceptionHandler`, domain exceptions | ✅ Done |
 | 3 | JWT security (defense in depth) + correlation ID filter | ✅ Done |
 | 4 | `PaymentController` + `PaymentService` with idempotency (sequential, conflict, concurrent race) | ✅ Done |
@@ -195,9 +203,9 @@ See [`.env.example`](../.env.example) in the repository root.
 | 6 | Admin refunds (partial and full) | ✅ Done |
 | 7 | Idempotency key TTL cleanup and stuck-PENDING recovery | ✅ Done |
 | 8 | Testcontainers integration tests, incl. the 20-thread same-key race | ✅ Done |
-| 9 | Resilience4j (circuit breaker, 3s time limiter, retry, bulkhead) | 📋 Next |
-| 10 | Outbox poller → Kafka `payment-events` (partition key `paymentId`) | 📋 Planned |
-| 11 | Dockerfile, JSON structured logging | 📋 Planned |
+| 9 | Resilience4j (circuit breaker, 3s time limiter, retry, bulkhead) | ✅ Done |
+| 10 | Outbox relay → Kafka `payment-events` (partition key `paymentId`) | ✅ Done |
+| 11 | Dockerfile (root, shared), JSON structured logging | ✅ Done |
 
 ### Tests
 | Test | Covers |
@@ -211,6 +219,10 @@ See [`.env.example`](../.env.example) in the repository root.
 | `controller/PaymentControllerTest` | `@WebMvcTest` with real security: status codes, roles, validation, error codes |
 | `scheduler/IdempotencyKeyCleanupJobTest` | Stuck PENDING keys, already-finished payments, TTL delete |
 | `integration/PaymentIdempotencyIntegrationTest` | **Real PostgreSQL** (Testcontainers): happy path + outbox row, sequential replay, payload conflict, **20 concurrent requests with one key → one bank charge, one payment, one outbox row**, refund cap |
+| `bank/ResilientBankClientTest` | CLOSED → OPEN → HALF_OPEN → CLOSED, fast fail while open, no retry on decline, timeout or 4xx, bulkhead cap |
+| `integration/BankResilienceIntegrationTest` | Real wiring over HTTP to a stub bank: open circuit → fast 503 and FAILED payments, 3s cut-off without retry, decline called once, admin-only actuator, health stays UP |
+| `outbox/OutboxPublisherTest` | Key = paymentId, correlation header, batch stops at the first failed send |
+| `integration/OutboxKafkaIntegrationTest` | **Real PostgreSQL + Kafka**: a payment's event reaches the topic keyed by paymentId with its correlation ID; a row committed while no publisher ran is delivered later |
 
 Integration tests need Docker. `src/test/resources/docker-java.properties` pins `api.version=1.44`, because Docker Engine 29+ rejects the older API version Testcontainers asks for by default.
 
@@ -219,8 +231,8 @@ Integration tests need Docker. `src/test/resources/docker-java.properties` pins 
 ## 9. How to Run Locally
 
 ```bash
-# 1. Start Postgres
-docker-compose up -d postgres
+# 1. Start Postgres and Kafka with their ports published
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres kafka
 
 # 2. Build (installs common-lib) and run
 export JWT_SECRET=...   DB_PASSWORD=...     # see .env.example
@@ -231,4 +243,4 @@ export JWT_SECRET=...   DB_PASSWORD=...     # see .env.example
 ./mvnw test -pl payment-service -am
 ```
 
-Until `mock-bank-service` exists, `POST /api/v1/payments` returns 503 `PAYMENT_GATEWAY_UNAVAILABLE`, which is the designed behaviour when the bank can't be reached.
+Start `mock-bank-service` too, or `POST /api/v1/payments` returns 503 `PAYMENT_GATEWAY_UNAVAILABLE` (the designed behaviour when the bank can't be reached). For the full stack use `docker compose up --build` from the repository root.

@@ -3,7 +3,6 @@ package com.sentinelpay.payment.bank;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatusCode;
-import org.springframework.stereotype.Component;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
@@ -16,8 +15,9 @@ import org.springframework.web.client.RestClientException;
  *   <li>5xx, connection refused, read timeout → {@link BankUnavailableException}</li>
  *   <li>4xx → {@link IllegalStateException}: our request was wrong, retrying won't help</li>
  * </ul>
+ *
+ * <p>Not a Spring bean by itself: {@code BankClientConfig} wraps it in {@link ResilientBankClient}.
  */
-@Component
 public class HttpBankClient implements BankClient {
 
     private static final Logger log = LoggerFactory.getLogger(HttpBankClient.class);

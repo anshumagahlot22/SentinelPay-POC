@@ -9,6 +9,7 @@ The single entry point to SentinelPay. Port **8080**. Built on Spring Cloud Gate
 | `/api/v1/auth/**` | auth-service `${AUTH_SERVICE_URL}` (default `http://localhost:8081`) | 5 req/s, burst 10 |
 | `/api/v1/payments`, `/api/v1/payments/**` | payment-service `${PAYMENT_SERVICE_URL}` (default `:8082`) | 10 req/s, burst 20 |
 | `/api/v1/ledger/**` | ledger-service `${LEDGER_SERVICE_URL}` (default `:8083`) | 10 req/s, burst 20 |
+| `/api/v1/admin/payment/circuitbreakers[/**]`, `.../circuitbreakerevents[/**]` | payment-service `/actuator/circuitbreakers…` (path rewritten), ADMIN only | none |
 
 ## Request pipeline
 
@@ -26,6 +27,7 @@ The single entry point to SentinelPay. Port **8080**. Built on Spring Cloud Gate
 | `POST /api/v1/payments/{id}/refunds` | 401 | 403 | yes |
 | `/api/v1/payments/**` (other) | 401 | yes | yes |
 | `/api/v1/ledger/**` | 401 | 403 | yes |
+| `/api/v1/admin/**` | 401 | 403 | yes |
 | anything else | 401 | routed or 404 | routed or 404 |
 
 ## Errors
@@ -47,7 +49,7 @@ All gateway-made errors use the standard `ApiError` body with the correlation ID
 
 ## Tests
 
-`GatewayIntegrationTest` (14 tests) starts Redis in Testcontainers and a small in-process HTTP stub for the downstream services. It covers the 401 cases (missing, tampered, expired token), the 403 cases, public login and health, header propagation, correlation ID keep/replace, a down service (503), an unknown path (404) and a burst of 50 concurrent requests from one user (429s with the standard body, while another user is still served).
+`GatewayIntegrationTest` (15 tests) starts Redis in Testcontainers and a small in-process HTTP stub for the downstream services. It covers the 401 cases (missing, tampered, expired token), the 403 cases, public login and health, header propagation, correlation ID keep/replace, a down service (503), an unknown path (404), the admin circuit-breaker route and a burst of 50 concurrent requests from one user (429s with the standard body, while another user is still served).
 
 ```bash
 mvn -pl api-gateway -am test

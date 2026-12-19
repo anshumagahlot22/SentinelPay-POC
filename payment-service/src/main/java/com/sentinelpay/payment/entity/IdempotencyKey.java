@@ -77,11 +77,19 @@ public class IdempotencyKey implements Persistable<UUID> {
      * @param ttl how long the key is remembered; a retry after expiry is treated as a new request
      */
     public IdempotencyKey(UUID idempotencyKey, UUID paymentId, String payloadHash, Duration ttl) {
+        this(idempotencyKey, paymentId, payloadHash, ttl, Instant.now());
+    }
+
+    /**
+     * Same as above, with the claim time given by the caller. The service passes its own
+     * {@link java.time.Clock}, so the expiry is measured on the same clock that later checks it.
+     */
+    public IdempotencyKey(UUID idempotencyKey, UUID paymentId, String payloadHash, Duration ttl, Instant now) {
         this.idempotencyKey = Objects.requireNonNull(idempotencyKey, "idempotencyKey");
         this.paymentId = Objects.requireNonNull(paymentId, "paymentId");
         this.payloadHash = Objects.requireNonNull(payloadHash, "payloadHash");
         this.status = IdempotencyStatus.PENDING;
-        Instant now = Instant.now();
+        Objects.requireNonNull(now, "now");
         this.createdAt = now;
         this.updatedAt = now;
         this.expiresAt = now.plus(Objects.requireNonNull(ttl, "ttl"));

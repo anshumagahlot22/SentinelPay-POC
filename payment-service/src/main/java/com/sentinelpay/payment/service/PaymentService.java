@@ -125,7 +125,8 @@ public class PaymentService {
                 method.cardToken(), CardMaskingUtil.maskFromLast4(method.last4()), correlationId,
                 request.merchantOrderId(), request.description(), method.brand()));
         idempotencyKeyRepository.saveAndFlush(
-                new IdempotencyKey(idempotencyKey, payment.getPaymentId(), fingerprint, idempotencyTtl));
+                new IdempotencyKey(idempotencyKey, payment.getPaymentId(), fingerprint, idempotencyTtl,
+                        clock.instant()));
         log.info("Created payment {} for merchantOrderId={} amount={} {} card={}",
                 payment.getPaymentId(), payment.getMerchantOrderId(), payment.getAmount(),
                 payment.getCurrency(), payment.getMaskedCard());

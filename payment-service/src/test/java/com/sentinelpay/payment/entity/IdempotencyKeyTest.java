@@ -4,6 +4,7 @@ import com.sentinelpay.payment.enums.IdempotencyStatus;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -23,6 +24,19 @@ class IdempotencyKeyTest {
 
         assertThat(key.getStatus()).isEqualTo(IdempotencyStatus.PENDING);
         assertThat(Duration.between(key.getCreatedAt(), key.getExpiresAt())).isEqualTo(Duration.ofHours(24));
+    }
+
+    @Test
+    void expiryIsMeasuredFromTheGivenClaimTime_notTheWallClock() {
+        // Regression: the key used Instant.now() while the service checked expiry with its own
+        // Clock, so with a clock that differs from the wall clock a key could never expire.
+        Instant claimedAt = Instant.parse("2026-01-01T00:00:00Z");
+        IdempotencyKey key = new IdempotencyKey(UUID.randomUUID(), UUID.randomUUID(), HASH,
+                Duration.ofHours(24), claimedAt);
+
+        assertThat(key.getCreatedAt()).isEqualTo(claimedAt);
+        assertThat(key.isExpired(claimedAt.plus(Duration.ofHours(23)))).isFalse();
+        assertThat(key.isExpired(claimedAt.plus(Duration.ofHours(24)))).isTrue();
     }
 
     @Test

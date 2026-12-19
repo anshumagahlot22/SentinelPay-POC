@@ -43,15 +43,15 @@ flowchart TD
 
 ---
 
-## 2. Platform Modules & Current Progress
+## 2. Platform Modules
 
-The platform is designed as a multi-module Maven monorepo. Current implementation status:
+A multi-module Maven monorepo. Every module is implemented and tested:
 
 | Module Name | Port | Responsibility | Storage | Status |
 |---|---|---|---|---|
 | [`common-lib`](./common-lib) | — | Shared DTOs (`ApiError`), the `PaymentEvent` Kafka contract, enums (`Role`), utilities (`TokenHashUtil`, `CardMaskingUtil`) | None | ✅ **Foundation Implemented** |
-| [`auth-service`](./auth-service) | `8081` | Issues JWT pairs, 4-table RBAC (`users`, `roles`, `user_roles`, `refresh_tokens`), refresh token rotation with reuse detection, scheduled token cleanup | PostgreSQL (`sentinelpay_auth`) | ✅ **Implemented (API & DB)**, error-handler tests; Dockerfile pending |
-| [`payment-service`](./payment-service) | `8082` | Payment processing, DB-enforced idempotency, Resilience4j bank call wrapper, transactional outbox publishing | PostgreSQL (`sentinelpay_payment`) | 🟡 **Core flow done**: payment and refund endpoints, idempotency race-tested on PostgreSQL, bank client, partial refunds, outbox writes. Kafka publisher and Resilience4j next |
+| [`auth-service`](./auth-service) | `8081` | Issues JWT pairs, 4-table RBAC (`users`, `roles`, `user_roles`, `refresh_tokens`), refresh token rotation with reuse detection, scheduled token cleanup | PostgreSQL (`sentinelpay_auth`) | ✅ **Implemented**, unit tests for login and error mapping |
+| [`payment-service`](./payment-service) | `8082` | Payment processing, DB-enforced idempotency, Resilience4j bank call wrapper, transactional outbox publishing | PostgreSQL (`sentinelpay_payment`) | ✅ **Implemented**: payment and refund endpoints, idempotency race-tested on PostgreSQL, Resilience4j around the bank call, partial refunds, transactional outbox relay to Kafka |
 | [`ledger-service`](./ledger-service) | `8083` | Kafka consumer, deduplication via event UUID, append-only transaction ledger, admin read API | PostgreSQL (`sentinelpay_ledger`) | ✅ **Implemented**: idempotent consumer, dead-letter topic, append-only in 3 layers, tested on real Kafka + PostgreSQL |
 | [`api-gateway`](./api-gateway) | `8080` | Spring Cloud Gateway edge router, Redis rate limiting, correlation ID injection, edge JWT verification | Redis (rate-limit counters) | ✅ **Implemented**: role matrix, per-user rate limits, standard error bodies, tested with Redis |
 | [`mock-bank-service`](./mock-bank-service) | `8085` | Simulates a banking gateway with configurable behaviors (Success, Decline, Latency/Delay, 5xx outages), idempotent per payment | In-memory | ✅ **Implemented** |
@@ -68,16 +68,18 @@ SentinelPay follows a colocated documentation pattern:
 ```
 sentinelpay-poc/
 ├── pom.xml                    # Parent POM (BOM management)
-├── docker-compose.yml         # Supporting infra (Postgres, Redis, Kafka, ZK)
+├── Dockerfile                 # One multi-stage build for every service (MODULE build arg)
+├── docker-compose.yml         # Full stack; only the gateway (8080) is published
+├── docker-compose.dev.yml     # Publishes infra ports for running services from an IDE
 ├── docs/                      # Global / cross-cutting system documentation
 │   ├── specifications/        # Assignment specifications & requirements
-│   └── adr/                   # [Planned] Architecture Decision Records
+│   └── adr/                   # Architecture Decision Records 0001-0004
 ├── common-lib/                # [Implemented] Shared contracts & utilities
 │   └── README.md              # Library contracts & exported packages
 ├── auth-service/              # [Implemented] JWT auth + user management
 │   ├── README.md              # Service documentation & API quickstart
 │   └── docs/                  # Service-specific implementation plans & specs
-├── payment-service/           # [In progress] Payment processing (core)
+├── payment-service/           # [Implemented] Payment processing (core)
 │   └── README.md              # Schema, state machine, DTOs, security, progress
 ├── ledger-service/            # [Implemented] Append-only ledger, Kafka consumer
 │   └── README.md
@@ -85,7 +87,7 @@ sentinelpay-poc/
 │   └── README.md
 ├── mock-bank-service/         # [Implemented] Configurable bank stub
 │   └── README.md
-└── demo/                      # [Planned] Demo scripts for 11 required scenarios
+└── demo/                      # [Implemented] Scripts for the 11 scenarios + requests.http
 ```
 
 ---
@@ -93,18 +95,20 @@ sentinelpay-poc/
 ## 4. Key Architectural Pillars
 
 ### 4.1 Zero Double Charges (Idempotency)
-- **API Boundary**: `POST /payments` requires an `Idempotency-Key` (UUID). The platform guarantees that concurrent or repeated submissions with the same key and payload execute the charge exactly once using database constraints and pessimistic/optimistic locking. Conflicting payloads with the same key return `409 Conflict`.
-- **Consumer Boundary**: `ledger-service` tracks processed `eventId` entries in a dedicated deduplication table. Duplicate Kafka messages are acknowledged but discarded before writing to the append-only ledger.
-- **Transactional Outbox Pattern**: Assures that events are safely persisted to the database in the same transaction as the payment record, and then dispatched to Kafka asynchronously by an outbox publisher. This prevents event loss due to runtime crashes.
+- **API boundary**: `POST /payments` requires an `Idempotency-Key` (UUID). The payment row and the key row are inserted in one transaction before the bank is called; the key's primary key lets exactly one concurrent request win, and the others replay its result (or get `409 IDEMPOTENCY_REQUEST_IN_PROGRESS` while it is still running). A different payload with the same key gets `409 IDEMPOTENCY_KEY_CONFLICT`. See [ADR 0001](./docs/adr/0001-idempotency-key-storage-and-races.md).
+- **Consumer boundary**: `ledger_entries.event_id` is unique and rows are written with `INSERT ... ON CONFLICT (event_id) DO NOTHING`, so a redelivered Kafka event inserts nothing. See [ADR 0003](./docs/adr/0003-kafka-partitioning-and-ordering.md).
+- **Transactional outbox**: the event is written to an `outbox` table in the same transaction as the payment change; a relay sends it to Kafka (key = paymentId) and marks it published only after Kafka's ack. A crash can cause a re-send, never a lost event. See [ADR 0004](./docs/adr/0004-transactional-outbox.md).
 
 ### 4.2 Downstream Fault Tolerance (Resilience)
-- **Circuit Breaker**: Detects downstream mock bank outages and shifts to `OPEN` state, immediately failing with a standard `503 Service Unavailable` API error to protect resources.
-- **Time Limiter**: Terminates any downstream bank calls taking longer than `3 seconds` to avoid thread exhaustion.
-- **Bulkhead**: Limits concurrent request threads allocated for mock bank calls.
-- **Retry**: Safely retries transient network/5xx gateway issues, but **never** retries declines.
+Retry → CircuitBreaker → Bulkhead → TimeLimiter → HTTP call (Resilience4j, [ADR 0002](./docs/adr/0002-circuit-breaker-and-behaviour-when-open.md)):
+- **Circuit breaker**: opens when 50% of the last 10 calls failed (at least 5), stays open 10s, then lets 3 trial calls through. While open, payments fail in milliseconds with `503 PAYMENT_GATEWAY_UNAVAILABLE` and are recorded as FAILED; the bank is not called.
+- **Time limiter**: each bank call is cut off after 3 seconds.
+- **Bulkhead**: at most 10 concurrent bank calls; extra requests get a fast 503 instead of waiting on a thread.
+- **Retry**: up to 3 attempts for 5xx and connection errors only. **Never** a decline, never a timeout. Safe because the bank is idempotent per paymentId.
+- **Visibility**: circuit state on payment-service Actuator, exposed to admins at `GET /api/v1/admin/payment/circuitbreakers` through the gateway.
 
 ### 4.3 Defense-in-Depth Security
-- Centralized token checking and rate-limiting at the `api-gateway` level.
+- Centralized token checking and rate-limiting at the `api-gateway` level. In Docker only the gateway is published; the other services, PostgreSQL, Kafka and Redis are internal.
 - Spring Security verification is repeated locally inside `payment-service` and `ledger-service` to enforce role checking (`ROLE_USER` vs. `ROLE_ADMIN`) at the endpoint/method level.
 - Sensitive payment data (PAN/Card Numbers) is masked (`**** **** **** 1234`) in log output, responses, and database entries using tokenized references.
 
@@ -113,96 +117,57 @@ sentinelpay-poc/
 ## 5. Run & Build Instructions
 
 ### Prerequisites
-- **Java 21**
-- **Maven 3.9+** (or use included `./mvnw` / `mvnw.cmd`)
-- **Docker & Docker Compose**
+- **Docker & Docker Compose** (for the full stack and the integration tests)
+- **Java 21** and **Maven 3.9+** (or the included `./mvnw`) to build and test locally
+- `curl`, `jq` and `openssl` for the demo scripts
 
-### Step 1: Start Infrastructure (PostgreSQL, Redis, Kafka, Zookeeper)
-Start the backing infrastructure containers via Docker Compose:
+### Option A: the whole platform in Docker (one command)
 ```bash
-docker-compose up -d
+cp .env.example .env          # set JWT_SECRET (at least 32 bytes) and DB_PASSWORD
+docker compose up --build     # builds every service image, then starts 9 containers
 ```
-This spins up:
-- **PostgreSQL 16** (`localhost:5432`): Automatically executes `docker/postgres/init-databases.sql` to initialize `sentinelpay_auth`, `sentinelpay_payment`, and `sentinelpay_ledger`.
-- **Redis 7** (`localhost:6379`): Cache and rate limiter store.
-- **Apache Kafka & Zookeeper** (`localhost:9092` / `localhost:2181`): Distributed event broker.
+The gateway is on `http://localhost:8080` once `sentinelpay-gateway` is healthy. Nothing else is published, except the mock bank's control port on `127.0.0.1:8085` for the demo scripts. Every service logs JSON lines with the correlation ID (`json-logs` profile).
 
-### Step 2: Build the Implemented Modules
-Build every module (this also runs all tests; the integration tests need Docker):
+Seeded users: `user` / `User@123456` (`ROLE_USER`) and `admin` / `Admin@123456` (`ROLE_ADMIN`, `ROLE_USER`).
+
 ```bash
-# Linux / macOS
-./mvnw clean install
-
-# Windows (PowerShell / CMD)
-.\mvnw.cmd clean install
+./demo/run-all.sh             # runs the 11 scenarios and checks each one
 ```
 
-### Step 3: Run `auth-service`
-Run the authentication service locally:
+### Option B: services from Maven or an IDE
 ```bash
-# Linux / macOS
+# Infrastructure only, with its ports published (dev override)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis kafka
+
+./mvnw clean install          # builds everything and runs the tests (needs Docker for Testcontainers)
+
+# Each in its own terminal; export JWT_SECRET (same value everywhere) and DB_PASSWORD first
 ./mvnw -pl auth-service spring-boot:run
-
-# Windows (PowerShell / CMD)
-.\mvnw.cmd -pl auth-service spring-boot:run
-```
-*(Alternatively, run `com.sentinelpay.auth.AuthServiceApplication` directly from your IDE).*
-
-### Step 4 (optional): Run `payment-service`
-```bash
-./mvnw -pl payment-service spring-boot:run
-```
-`JWT_SECRET` and `DB_PASSWORD` have no defaults; copy the names from [`.env.example`](./.env.example). `JWT_SECRET` must have the same value in every service. See [`payment-service/README.md`](./payment-service/README.md) for the API.
-
-### Step 5 (optional): Run the mock bank, the ledger and the gateway
-```bash
 ./mvnw -pl mock-bank-service spring-boot:run   # MOCK_BANK_MODE=SUCCESS|DECLINE|SLOW|DOWN
-./mvnw -pl ledger-service spring-boot:run      # consumes payment-events from localhost:9092
+./mvnw -pl payment-service spring-boot:run     # BANK_BASE_URL defaults to http://localhost:8085
+./mvnw -pl ledger-service spring-boot:run      # KAFKA_BOOTSTRAP_SERVERS defaults to localhost:9092
 ./mvnw -pl api-gateway spring-boot:run         # entry point on :8080, needs Redis
 ```
-Then call everything through `http://localhost:8080`. The payment-service writes events to its outbox table; the publisher that sends them to Kafka (and so to the ledger) comes next.
-
-> [!NOTE]
-> Once all microservices and their respective Dockerfiles are implemented, `docker-compose up --build` will orchestrate both infrastructure and application containers in a unified Docker network.
 
 ---
 
 ## 6. Testing & Verification
 
-### 6.1 Currently Available APIs (`auth-service` on port `8081`)
+### 6.1 Calling the API
 
-On startup, Flyway applies database migrations V1–V4 and `DataSeeder` seeds test users:
-- **Admin**: `admin` / `Admin@123456` (`ROLE_ADMIN`, `ROLE_USER`)
-- **Standard User**: `user` / `User@123456` (`ROLE_USER`)
+[`demo/requests.http`](./demo/requests.http) has every endpoint (IntelliJ HTTP client or VS Code REST Client). A first payment through the gateway:
 
-#### Health Check
 ```bash
-curl http://localhost:8081/actuator/health
-# Response: {"status":"UP"}
+TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"user","password":"User@123456"}' | jq -r .accessToken)
+
+curl -s -X POST http://localhost:8080/api/v1/payments \
+  -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json' \
+  -d '{"merchantOrderId":"ORD-1","amount":249.99,"currency":"USD",
+       "paymentMethod":{"type":"CARD","cardToken":"tok_visa_4242","last4":"4242","brand":"VISA"}}'
 ```
 
-#### User Login
-```bash
-curl -X POST http://localhost:8081/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username": "user", "password": "User@123456"}'
-```
-
-#### User Registration
-```bash
-curl -X POST http://localhost:8081/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"username": "alice", "email": "alice@example.com", "password": "Password@123"}'
-```
-
-#### Refresh Token Rotation
-```bash
-curl -X POST http://localhost:8081/api/v1/auth/refresh \
-  -H "Content-Type: application/json" \
-  -d '{"refreshToken": "<YOUR_REFRESH_TOKEN>"}'
-```
-
-### 6.2 Automated Tests Available Today
+### 6.2 Automated tests
 
 ```bash
 ./mvnw test
@@ -211,31 +176,35 @@ curl -X POST http://localhost:8081/api/v1/auth/refresh \
 | Module | Tests |
 |---|---|
 | `common-lib` | `ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest`, `PaymentEventTest` |
-| `payment-service` | Unit: state machine, entity, idempotency key, JWT, 401/403 matrix, bank client, `PaymentService`, controller, cleanup job. Integration (Testcontainers PostgreSQL): happy path, sequential replay, payload conflict, **20 concurrent requests with one Idempotency-Key → exactly one bank charge**, refund cap |
-| `auth-service` | `GlobalExceptionHandlerTest`: unknown path 404, wrong method 405, broken JSON 400 |
+| `payment-service` | Unit: state machine, entity, idempotency key, JWT, 401/403 matrix, bank client, `PaymentService`, controller, cleanup job, Resilience4j wrapper (CLOSED → OPEN → HALF_OPEN → CLOSED, no retry on declines or timeouts, bulkhead cap), outbox relay. Integration (Testcontainers): happy path, sequential replay, payload conflict, **20 concurrent requests with one Idempotency-Key → exactly one bank charge**, refund cap, circuit breaker and 3s time limit over HTTP, outbox → real Kafka including a row left by a crash |
+| `auth-service` | `GlobalExceptionHandlerTest` (404, 405, 400 instead of 500), `AuthServiceTest` (`expiresIn` is the access token lifetime) |
 | `mock-bank-service` | `BankSimulatorTest` (modes, decline token, replay per payment, 20-thread race → one decision), `MockBankApiTest` |
 | `ledger-service` | Unit `LedgerServiceTest`. Integration (Testcontainers PostgreSQL + Kafka): charge and refund entries, **duplicate event → one ledger row**, poison message → dead-letter topic while the consumer keeps going, UPDATE/DELETE blocked by the DB trigger, admin-only read API |
-| `api-gateway` | Integration (Testcontainers Redis + stub services): 401 for missing/tampered/expired tokens, 403 matrix, correlation ID propagation, down service 503, unknown path 404, **burst of 50 requests → 429 `RATE_LIMIT_EXCEEDED`** |
+| `api-gateway` | Integration (Testcontainers Redis + stub services): 401 for missing/tampered/expired tokens, 403 matrix, correlation ID propagation, down service 503, unknown path 404, admin circuit-breaker route, **burst of 50 requests → 429 `RATE_LIMIT_EXCEEDED`** |
 
-134 tests in total, all passing.
+153 tests in total, all passing.
 
 The integration tests need Docker running.
 
-### 6.3 Planned End-to-End Demo Scenarios (11 Scenarios)
+### 6.3 End-to-end demo scenarios
 
-Automated scripts under `demo/` and Architecture Decision Records under `docs/adr/` are scheduled for implementation alongside the downstream microservices:
+Each scenario has a script in [`demo/`](./demo) that checks its outcome and prints PASS or FAIL; `./demo/run-all.sh` runs all 11 against the Docker stack.
 
-1. Happy path payment with valid JWT (`201 CAPTURED`, ledger entry)
-2. No/expired/tampered JWT rejected at edge (`401 Unauthorized`)
-3. Role authorization matrix (`403 Forbidden` on admin-only actions)
-4. Sequential Idempotency-Key retries (exact same payment ID, zero double charges)
-5. 20 concurrent requests with same key (exactly one charge)
-6. Same key with conflicting payload (`409 Conflict`)
-7. Mock bank outages triggering Circuit Breaker (`CLOSED` → `OPEN` → `HALF_OPEN` → `CLOSED`)
-8. Mock bank delay triggering Time Limiter (3s timeout) and Bulkhead isolation
-9. Duplicate Kafka event deduplication in ledger consumer
-10. Transactional Outbox recovery after server crash
-11. Gateway rate limiting burst triggers (`429 Too Many Requests`)
+| # | Scenario | Script |
+|---|---|---|
+| 1 | Happy path: `201 CAPTURED`, one ledger entry | `01-happy-path.sh` |
+| 2 | No, expired or tampered JWT: `401` at the gateway | `02-jwt-rejected.sh` |
+| 3 | USER reads another user's payment or tries a refund: `403` | `03-role-matrix.sh` |
+| 4 | Same Idempotency-Key three times: one payment, one charge, one ledger entry | `04-idempotent-retry.sh` |
+| 5 | 20 concurrent requests, same key: exactly one charge | `05-concurrent-same-key.sh` |
+| 6 | Same key, different payload: `409` | `06-key-conflict.sh` |
+| 7 | Bank down: circuit opens, fast 503s, then HALF_OPEN → CLOSED | `07-circuit-breaker.sh` |
+| 8 | Bank 10s slow: cut at 3s, bulkhead caps concurrent bank calls at 10 | `08-time-limiter-bulkhead.sh` |
+| 9 | Duplicate Kafka event: still one ledger entry | `09-duplicate-kafka-event.sh` |
+| 10 | Service killed after commit, before publish: event arrives after restart | `10-outbox-crash-recovery.sh` |
+| 11 | Burst of 50 requests from one user: `429` | `11-rate-limit.sh` |
+
+Design decisions are in [`docs/adr/`](./docs/adr).
 
 ---
 
@@ -243,4 +212,6 @@ Automated scripts under `demo/` and Architecture Decision Records under `docs/ad
 
 - **Mock Bank Configuration**: Changes to mock bank behaviors are configured via properties/environment variables and are meant for testing scenario environments.
 - **Stateless Verification**: JWT validation currently relies on shared symmetric keys (HS256) distributed via environment variables. In an enterprise production deployment, RS256/ES256 asymmetric keys with a JWKS endpoint would be used.
-- **Work in progress**: the outbox → Kafka publisher, Resilience4j, Dockerfiles and the full-stack compose file are not built yet. See the "Known Gaps" section of [`CLAUDE.md`](./CLAUDE.md) for the full list.
+- **Open circuit rejects**: a payment refused while the circuit is open is FAILED, not queued for a later retry (ADR 0002).
+- **Outbox retention and DLT**: published outbox rows are kept, and dead-lettered events are only logged; replay is manual.
+- See the "Known Gaps" section of [`CLAUDE.md`](./CLAUDE.md) for the full list.

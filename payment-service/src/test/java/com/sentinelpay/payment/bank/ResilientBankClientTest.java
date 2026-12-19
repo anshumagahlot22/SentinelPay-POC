@@ -2,6 +2,7 @@ package com.sentinelpay.payment.bank;
 
 import io.github.resilience4j.bulkhead.Bulkhead;
 import io.github.resilience4j.bulkhead.BulkheadConfig;
+import io.github.resilience4j.bulkhead.BulkheadFullException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.retry.Retry;
@@ -43,7 +44,7 @@ class ResilientBankClientTest {
             .waitDurationInOpenState(Duration.ofMillis(300))
             .permittedNumberOfCallsInHalfOpenState(3)
             .recordExceptions(BankUnavailableException.class)
-            .ignoreExceptions(IllegalStateException.class)
+            .ignoreExceptions(IllegalStateException.class, BulkheadFullException.class)
             .build());
     private final Retry retry = Retry.of("bank", RetryConfig.custom()
             .maxAttempts(3)
@@ -174,6 +175,8 @@ class ResilientBankClientTest {
                     .isInstanceOf(BankUnavailableException.class)
                     .hasMessageContaining("Too many bank calls");
             assertThat(bank.calls.get()).isEqualTo(2);
+            // A rejection is our own load shedding, not a bank result: the breaker must not count it.
+            assertThat(circuitBreaker.getMetrics().getNumberOfBufferedCalls()).isZero();
 
             bank.release.countDown();
             for (Future<?> f : inFlight) {

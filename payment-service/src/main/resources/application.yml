@@ -91,6 +91,7 @@ resilience4j:
           - com.sentinelpay.payment.bank.BankUnavailableException
         ignore-exceptions:
           - java.lang.IllegalStateException    # our own bad request (4xx), not a bank outage
+          - io.github.resilience4j.bulkhead.BulkheadFullException   # we turned it away, the bank never saw it
         register-health-indicator: true
   retry:
     instances:

@@ -1,0 +1,128 @@
+### SentinelPay API — every endpoint, through the gateway.
+### Works with the IntelliJ HTTP client and the VS Code "REST Client" extension.
+@gateway = http://localhost:8080
+@bank = http://127.0.0.1:8085
+
+### ---------------------------------------------------------------- auth (public)
+
+### Register a new user (gets ROLE_USER)
+POST {{gateway}}/api/v1/auth/register
+Content-Type: application/json
+
+{"username": "alice", "email": "alice@example.com", "password": "Alice@123456"}
+
+### Log in as the seeded user; copy accessToken into @userToken
+# @name loginUser
+POST {{gateway}}/api/v1/auth/login
+Content-Type: application/json
+
+{"username": "user", "password": "User@123456"}
+
+### Log in as the seeded admin; copy accessToken into @adminToken
+# @name loginAdmin
+POST {{gateway}}/api/v1/auth/login
+Content-Type: application/json
+
+{"username": "admin", "password": "Admin@123456"}
+
+### Rotate a refresh token (the old one stops working)
+POST {{gateway}}/api/v1/auth/refresh
+Content-Type: application/json
+
+{"refreshToken": "paste-refresh-token-here"}
+
+@userToken = {{loginUser.response.body.accessToken}}
+@adminToken = {{loginAdmin.response.body.accessToken}}
+
+### ---------------------------------------------------------------- payments (USER)
+
+### Create a payment. Send it twice with the same Idempotency-Key: same payment, one charge.
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{userToken}}
+Idempotency-Key: 3f1c2b9e-7d4a-4c1e-9a77-2b5e8f0d1a11
+X-Correlation-Id: demo-http-1
+Content-Type: application/json
+
+{
+  "merchantOrderId": "ORD-1001",
+  "amount": 249.99,
+  "currency": "USD",
+  "description": "Annual plan",
+  "paymentMethod": {"type": "CARD", "cardToken": "tok_visa_4242", "last4": "4242", "brand": "VISA"}
+}
+
+### Same key, different amount -> 409 IDEMPOTENCY_KEY_CONFLICT
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{userToken}}
+Idempotency-Key: 3f1c2b9e-7d4a-4c1e-9a77-2b5e8f0d1a11
+Content-Type: application/json
+
+{
+  "merchantOrderId": "ORD-1001",
+  "amount": 999.00,
+  "currency": "USD",
+  "paymentMethod": {"type": "CARD", "cardToken": "tok_visa_4242", "last4": "4242", "brand": "VISA"}
+}
+
+### A card token starting with tok_decline is always declined by the mock bank (201, status DECLINED)
+POST {{gateway}}/api/v1/payments
+Authorization: Bearer {{userToken}}
+Idempotency-Key: 8b0e6c3a-1f2d-4e5b-8c9a-0d1e2f3a4b5c
+Content-Type: application/json
+
+{
+  "merchantOrderId": "ORD-1002",
+  "amount": 10.00,
+  "currency": "USD",
+  "paymentMethod": {"type": "CARD", "cardToken": "tok_decline_0002", "last4": "0002", "brand": "VISA"}
+}
+
+### List my payments (admins see all), newest first
+GET {{gateway}}/api/v1/payments?page=0&size=20
+Authorization: Bearer {{userToken}}
+
+### Get one payment (owner or admin)
+GET {{gateway}}/api/v1/payments/paste-payment-id-here
+Authorization: Bearer {{userToken}}
+
+### ---------------------------------------------------------------- admin
+
+### Partial refund (ADMIN only)
+POST {{gateway}}/api/v1/payments/paste-payment-id-here/refunds
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{"amount": 50.00, "reason": "Customer asked for a partial refund"}
+
+### Ledger entries of one payment (ADMIN only)
+GET {{gateway}}/api/v1/ledger/entries?paymentId=paste-payment-id-here
+Authorization: Bearer {{adminToken}}
+
+### All ledger entries, paged (ADMIN only)
+GET {{gateway}}/api/v1/ledger/entries?page=0&size=50
+Authorization: Bearer {{adminToken}}
+
+### Bank circuit breaker state (ADMIN only; rewritten to payment-service /actuator/circuitbreakers)
+GET {{gateway}}/api/v1/admin/payment/circuitbreakers
+Authorization: Bearer {{adminToken}}
+
+### Bank circuit breaker events: state transitions, errors, calls not permitted
+GET {{gateway}}/api/v1/admin/payment/circuitbreakerevents/bank
+Authorization: Bearer {{adminToken}}
+
+### Gateway health (public)
+GET {{gateway}}/actuator/health
+
+### ---------------------------------------------------------------- mock bank (test harness, localhost only)
+
+### Current mode and counters
+GET {{bank}}/api/v1/bank/admin/behavior
+
+### Switch mode: SUCCESS, DECLINE, SLOW (delayMs) or DOWN
+PUT {{bank}}/api/v1/bank/admin/behavior
+Content-Type: application/json
+
+{"mode": "DOWN", "delayMs": 10000}
+
+### Clear stored decisions and counters
+POST {{bank}}/api/v1/bank/admin/reset

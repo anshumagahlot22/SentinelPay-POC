@@ -57,8 +57,8 @@ public class IdempotencyKeyCleanupJob {
         this.clock = clock;
     }
 
-    @Scheduled(fixedDelayString = "${payment.idempotency.cleanup-interval:10m}",
-            initialDelayString = "${payment.idempotency.cleanup-initial-delay:1m}")
+    @Scheduled(fixedDelayString = "${payment.idempotency.cleanup-interval:PT10M}",
+            initialDelayString = "${payment.idempotency.cleanup-initial-delay:PT1M}")
     @Transactional
     public void run() {
         int stale = failStalePendingKeys();

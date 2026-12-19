@@ -2,6 +2,7 @@ package com.sentinelpay.payment.entity;
 
 import com.sentinelpay.payment.enums.PaymentStatus;
 import com.sentinelpay.payment.exception.InvalidStateTransitionException;
+import com.sentinelpay.payment.exception.RefundAmountExceededException;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -63,6 +64,10 @@ public class Payment {
 
     @Column(name = "failure_reason", length = 255)
     private String failureReason;
+
+    /** Running total of money given back; never exceeds {@link #amount} (also a DB CHECK). */
+    @Column(name = "refunded_amount", nullable = false, precision = 19, scale = 4)
+    private BigDecimal refundedAmount = BigDecimal.ZERO;
 
     @Version
     @Column(name = "version", nullable = false)
@@ -139,8 +144,33 @@ public class Payment {
         this.failureReason = reason;
     }
 
-    public void refund() {
-        transitionTo(PaymentStatus.REFUNDED);
+    /**
+     * Gives back {@code refundAmount} of a captured payment. Partial refunds are allowed; the payment
+     * becomes REFUNDED once the refunded total reaches the original amount.
+     *
+     * @throws InvalidStateTransitionException if the payment holds no captured money
+     * @throws RefundAmountExceededException   if the refund would exceed what is left to refund
+     */
+    public void refund(BigDecimal refundAmount) {
+        if (refundAmount == null || refundAmount.signum() <= 0) {
+            throw new IllegalArgumentException("refund amount must be greater than zero");
+        }
+        if (!status.isRefundable()) {
+            throw new InvalidStateTransitionException(
+                    "Invalid state transition from " + status + " to " + PaymentStatus.REFUNDED);
+        }
+        BigDecimal newTotal = refundedAmount.add(refundAmount);
+        if (newTotal.compareTo(amount) > 0) {
+            throw new RefundAmountExceededException("Refund of " + refundAmount.toPlainString()
+                    + " exceeds the refundable balance of " + getRefundableAmount().toPlainString());
+        }
+        transitionTo(newTotal.compareTo(amount) == 0 ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED);
+        this.refundedAmount = newTotal;
+    }
+
+    /** Money that can still be refunded. */
+    public BigDecimal getRefundableAmount() {
+        return amount.subtract(refundedAmount);
     }
 
     /**
@@ -167,6 +197,7 @@ public class Payment {
     public String getDescription() { return description; }
     public String getBrand() { return brand; }
     public String getFailureReason() { return failureReason; }
+    public BigDecimal getRefundedAmount() { return refundedAmount; }
     public Integer getVersion() { return version; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

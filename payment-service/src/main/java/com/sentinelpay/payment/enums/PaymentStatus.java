@@ -3,16 +3,26 @@ package com.sentinelpay.payment.enums;
 /**
  * Payment lifecycle state machine.
  *
- * Transitions (per POC requirement / CLAUDE.md):
- *   CREATED -> AUTHORIZED -> CAPTURED -> REFUNDED
- *                   |
- *                   +-> DECLINED
- *                   |
- *                   +-> FAILED
+ * <pre>
+ *   CREATED ──► AUTHORIZED ──► CAPTURED ──► PARTIALLY_REFUNDED ──► REFUNDED
+ *      │  │          │             │          (repeatable)            ▲
+ *      │  ▼          ▼             └──────────────────────────────────┘
+ *      │ DECLINED  FAILED                    (full refund at once)
+ *      ▼
+ *    FAILED
+ * </pre>
+ *
+ * <ul>
+ *   <li>{@code CREATED → DECLINED}: the bank refuses the charge instead of authorizing it.
+ *       DECLINED is final — a declined payment is never retried (hard constraint).</li>
+ *   <li>{@code CREATED → FAILED}: the bank could not be reached (timeout, circuit open, 5xx).</li>
+ *   <li>{@code AUTHORIZED → FAILED}: an infrastructure error after authorization, before capture.</li>
+ *   <li>{@code CAPTURED → PARTIALLY_REFUNDED}: admin refunds part of the amount; more partial
+ *       refunds keep it in PARTIALLY_REFUNDED until the full amount is given back.</li>
+ *   <li>{@code CAPTURED / PARTIALLY_REFUNDED → REFUNDED}: the refunded total reaches the amount.</li>
+ * </ul>
  *
  * Terminal states: DECLINED, FAILED, REFUNDED.
- * DECLINED is final — never retry a declined payment (hard constraint).
- * FAILED is internal-error terminal for the POC flow (retry deferred).
  */
 public enum PaymentStatus {
 
@@ -21,13 +31,19 @@ public enum PaymentStatus {
     CAPTURED,
     DECLINED,
     FAILED,
+    PARTIALLY_REFUNDED,
     REFUNDED;
+
+    /** True for states that hold captured money that can still be refunded. */
+    public boolean isRefundable() {
+        return this == CAPTURED || this == PARTIALLY_REFUNDED;
+    }
 
     public boolean canTransitionTo(PaymentStatus next) {
         return switch (this) {
-            case CREATED -> next == PaymentStatus.AUTHORIZED || next == PaymentStatus.FAILED;
-            case AUTHORIZED -> next == PaymentStatus.CAPTURED || next == PaymentStatus.DECLINED;
-            case CAPTURED -> next == PaymentStatus.REFUNDED;
+            case CREATED -> next == AUTHORIZED || next == DECLINED || next == FAILED;
+            case AUTHORIZED -> next == CAPTURED || next == FAILED;
+            case CAPTURED, PARTIALLY_REFUNDED -> next == PARTIALLY_REFUNDED || next == REFUNDED;
             case DECLINED, FAILED, REFUNDED -> false;
         };
     }

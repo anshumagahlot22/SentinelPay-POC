@@ -15,6 +15,9 @@
   - `correlationId` (`String`)
   - `path` (`String`)
 
+### `com.sentinelpay.common.event`
+- **`PaymentEvent`**: the Kafka event contract for the `payment-events` topic, shared by `payment-service` (producer, via its outbox) and `ledger-service` (consumer). Fields: `eventId` (UUID, the consumer's dedupe key), `eventType` (`PAYMENT_CAPTURED | PAYMENT_DECLINED | PAYMENT_FAILED | PAYMENT_REFUNDED`), `paymentId` (the partition key), `merchantOrderId`, `userId`, `amount` (`BigDecimal`), `currency`, `status`, `correlationId`, `occurredAt` (ISO-8601 UTC). For `PAYMENT_REFUNDED`, `amount` is the refunded amount. No card data, not even masked.
+
 ### `com.sentinelpay.common.enums`
 - **`Role`**: Strongly-typed platform security roles (`ROLE_USER`, `ROLE_ADMIN`).
 
@@ -25,14 +28,13 @@
   - `maskPan("4111-1111-1111-1111")` → `**** **** **** 1111` (strips non-digits; returns `**** **** **** ****` for null or fewer than 4 digits)
 
 ### Tests
-`ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest`. Run with `./mvnw test -pl common-lib`.
+`ApiErrorTest`, `RoleTest`, `CardMaskingUtilTest`, `PaymentEventTest`. Run with `./mvnw test -pl common-lib`.
 
 ---
 
 ## 2. Planned Additions (Future Phases)
 
-- **`PaymentEvent`**: Kafka event contract for the `payment-events` topic (`eventId`, `eventType`, `paymentId`, `userId`, `amount`, `currency`, `status`, `correlationId`, `occurredAt`). It belongs here because both `payment-service` (producer) and `ledger-service` (consumer) need it.
-- **`PaymentStatus`**: Currently lives in `payment-service` (`com.sentinelpay.payment.enums`). Move it here once `ledger-service` needs it for `PaymentEvent`.
+- **`PaymentStatus`**: Lives in `payment-service`. `PaymentEvent.status` is a plain string so `ledger-service` doesn't depend on the payment state machine; move the enum here only if a second service needs its rules.
 - **Shared exceptions**: Domain exceptions (`IdempotencyConflictException`, `PaymentNotFoundException`, ...) currently live in `payment-service`. Promote only the ones a second service needs.
 
 ---
